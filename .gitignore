@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Runtime artefacts (logs, chunk data, client caches, pid files)
+logs/
+data/
+cache/
+run/
