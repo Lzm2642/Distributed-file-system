@@ -1,40 +1,57 @@
 """Client CLI.
 
-Sub-commands:
-    serve   run the client-side RPC service (accepts cache invalidations)
-    ping    health-check the MDS and/or the data nodes
+File commands (D5/D6):
+    mkdir PATH                 create a directory
+    touch PATH                 create an empty file (idempotent)
+    write PATH [--text T | --file LOCAL | < stdin]
+    read PATH [--out LOCAL]    print to stdout or save to a local file
+    rm PATH                    delete a file or an empty directory
+    stat PATH                  show inode attributes as JSON
+    ls [PATH]                  list a directory
 
-The file operations (write/read/ls/...) are added in D5 once the metadata and
-chunk layers exist.
+Service commands (D1):
+    serve                      run the client-side RPC service
+    ping [TARGET]              health-check MDS / DNs / clients
+
+Every file command appends a structured line to ``logs/ops-<name>.log`` and
+prints ``OK ...`` on success or exits with status 1 on failure.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import sys
 import time
 
+from src.client.cache import ClientCache
+from src.client.fs import ClientError, DFSClient
 from src.common.config import (
+    CACHE_DIR,
     CLIENT_PORTS,
     DEFAULT_HOST,
     DN_PORTS,
     LOG_DIR,
     MDS_PORT,
 )
+from src.common.errors import RPCError
 from src.common.logutil import setup_logging
 from src.rpc.client import RPCClient
 from src.rpc.fault import FaultConfig
 from src.rpc.server import RPCServer
 
 
+# --------------------------------------------------------------- service ops
 def build_server(
     name: str,
     host: str,
     port: int,
     *,
     fault: FaultConfig | None = None,
+    cache_dir: str | None = None,
 ) -> RPCServer:
     server = RPCServer(name, host, port, fault=fault or FaultConfig.from_env())
+    cache = ClientCache(cache_dir or os.path.join(CACHE_DIR, name))
 
     @server.method
     def ping():
@@ -46,12 +63,19 @@ def build_server(
         }
 
     @server.method
-    def invalidate(file_id=None, version=None):
-        # D1 stub. D11 replaces this with a real cache invalidation hook.
+    def invalidate(file_id=None, path=None, version=None):
+        evicted = cache.invalidate(inode_id=file_id, path=path)
         server.logger.info(
-            "cache invalidate request file_id=%s version=%s", file_id, version
+            "cache invalidate request file_id=%s path=%s version=%s evicted=%s",
+            file_id, path, version, evicted,
         )
-        return {"accepted": True, "file_id": file_id, "version": version}
+        return {
+            "accepted": True,
+            "file_id": file_id,
+            "path": path,
+            "version": version,
+            "evicted": evicted,
+        }
 
     return server
 
@@ -86,15 +110,153 @@ def cmd_ping(args: argparse.Namespace) -> int:
 def cmd_serve(args: argparse.Namespace) -> int:
     port = args.port if args.port is not None else CLIENT_PORTS.get(args.name, 8011)
     logger = setup_logging(args.name, log_dir=args.log_dir)
-    server = build_server(args.name, args.host, port)
-    logger.info("client %s service starting on %s:%s", args.name, args.host, port)
+    cache_dir = args.cache_dir or os.path.join(CACHE_DIR, args.name)
+    server = build_server(args.name, args.host, port, cache_dir=cache_dir)
+    service_id = f"service-{args.name}"
+    registered = False
     try:
+        registrar = RPCClient(
+            f"{args.name}.register", args.mds_host, args.mds_port, timeout=1.0
+        )
+        try:
+            registrar.call(
+                "register_client",
+                client_id=service_id,
+                host=args.host,
+                port=port,
+            )
+            registered = True
+            logger.info(
+                "client service %s registered with MDS for invalidation", service_id
+            )
+        except Exception as exc:  # noqa: BLE001 - MDS may still be starting
+            logger.warning(
+                "failed to register client service with MDS at %s:%s: %s",
+                args.mds_host, args.mds_port, exc,
+            )
+        finally:
+            registrar.close()
+        logger.info("client %s service starting on %s:%s", args.name, args.host, port)
         server.serve_forever()
     except KeyboardInterrupt:
         logger.info("client %s interrupted, shutting down", args.name)
     finally:
+        if registered:
+            try:
+                registrar = RPCClient(
+                    f"{args.name}.unregister",
+                    args.mds_host,
+                    args.mds_port,
+                    timeout=0.5,
+                )
+                try:
+                    registrar.call("unregister_client", client_id=service_id)
+                finally:
+                    registrar.close()
+            except Exception:  # noqa: BLE001 - best effort on shutdown
+                pass
         server.stop()
     return 0
+
+
+# ---------------------------------------------------------------- file ops
+def _open_client(args: argparse.Namespace) -> DFSClient:
+    # File commands print their result to stdout; structured op logs go to
+    # logs/ops-<name>.log, so the console logging handler stays off to keep
+    # machine-readable output clean.
+    setup_logging(args.name, log_dir=args.log_dir, console=False)
+    return DFSClient(
+        host=args.host,
+        mds_port=args.mds_port,
+        dn_ports={"dn1": args.dn1_port, "dn2": args.dn2_port},
+        client_name=args.name,
+        log_dir=args.log_dir,
+        cache_dir=args.cache_dir,
+        cache_ttl=args.cache_ttl,
+    )
+
+
+def cmd_mkdir(args: argparse.Namespace) -> int:
+    with _open_client(args) as client:
+        result = client.mkdir(args.path)
+    print(f"OK mkdir {args.path} (inode={result['id']})")
+    return 0
+
+
+def cmd_touch(args: argparse.Namespace) -> int:
+    with _open_client(args) as client:
+        result = client.touch(args.path)
+    print(f"OK touch {args.path} (inode={result['id']}, version={result['version']})")
+    return 0
+
+
+def cmd_write(args: argparse.Namespace) -> int:
+    if args.text is not None:
+        data = args.text.encode("utf-8")
+    elif args.file is not None:
+        with open(args.file, "rb") as fh:
+            data = fh.read()
+    else:
+        data = sys.stdin.buffer.read()
+    with _open_client(args) as client:
+        result = client.write(args.path, data)
+    print(
+        f"OK write {args.path} (bytes={result['size']}, version={result['version']}, "
+        f"chunks={len(result['chunks'])})"
+    )
+    return 0
+
+
+def cmd_read(args: argparse.Namespace) -> int:
+    with _open_client(args) as client:
+        data = client.read(args.path)
+    if args.out:
+        with open(args.out, "wb") as fh:
+            fh.write(data)
+        print(f"OK read {args.path} ({len(data)} bytes) -> {args.out}")
+    else:
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+    return 0
+
+
+def cmd_rm(args: argparse.Namespace) -> int:
+    with _open_client(args) as client:
+        result = client.rm(args.path)
+    print(f"OK rm {args.path} (kind={result['kind']})")
+    return 0
+
+
+def cmd_stat(args: argparse.Namespace) -> int:
+    with _open_client(args) as client:
+        result = client.stat(args.path)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_ls(args: argparse.Namespace) -> int:
+    with _open_client(args) as client:
+        result = client.ls(args.path)
+    print(f"listing {result['path']}")
+    print(f"{'KIND':<5} {'SIZE':>10} {'VER':>4}  NAME")
+    for entry in result["entries"]:
+        kind = "d" if entry["kind"] == "dir" else "-"
+        print(f"{kind:<5} {entry['size']:>10} {entry['version']:>4}  {entry['name']}")
+    if not result["entries"]:
+        print("(empty)")
+    return 0
+
+
+# ------------------------------------------------------------------- parser
+def _add_client_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--host", default=DEFAULT_HOST)
+    parser.add_argument("--mds-port", type=int, default=MDS_PORT)
+    parser.add_argument("--dn1-port", type=int, default=DN_PORTS["dn1"])
+    parser.add_argument("--dn2-port", type=int, default=DN_PORTS["dn2"])
+    parser.add_argument("--name", default="client-cli")
+    parser.add_argument("--log-dir", default=LOG_DIR)
+    parser.add_argument("--cache-dir", default=None)
+    parser.add_argument("--cache-ttl", type=float, default=None)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -106,6 +268,9 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--host", default=DEFAULT_HOST)
     serve.add_argument("--port", type=int, default=None)
     serve.add_argument("--log-dir", default=LOG_DIR)
+    serve.add_argument("--cache-dir", default=None)
+    serve.add_argument("--mds-host", default=DEFAULT_HOST)
+    serve.add_argument("--mds-port", type=int, default=MDS_PORT)
     serve.set_defaults(func=cmd_serve)
 
     ping = sub.add_parser("ping", help="health-check cluster processes")
@@ -124,12 +289,55 @@ def build_parser() -> argparse.ArgumentParser:
     ping.add_argument("--timeout", type=float, default=2.0)
     ping.set_defaults(func=cmd_ping)
 
+    mkdir = sub.add_parser("mkdir", help="create a directory")
+    mkdir.add_argument("path")
+    _add_client_args(mkdir)
+    mkdir.set_defaults(func=cmd_mkdir)
+
+    touch = sub.add_parser("touch", help="create an empty file")
+    touch.add_argument("path")
+    _add_client_args(touch)
+    touch.set_defaults(func=cmd_touch)
+
+    write = sub.add_parser("write", help="write a file (whole-file replace)")
+    write.add_argument("path")
+    source = write.add_mutually_exclusive_group()
+    source.add_argument("--text", default=None, help="write this UTF-8 text")
+    source.add_argument("--file", default=None, help="upload this local file")
+    _add_client_args(write)
+    write.set_defaults(func=cmd_write)
+
+    read = sub.add_parser("read", help="read a file")
+    read.add_argument("path")
+    read.add_argument("--out", default=None, help="save to this local file")
+    _add_client_args(read)
+    read.set_defaults(func=cmd_read)
+
+    rm = sub.add_parser("rm", help="delete a file or an empty directory")
+    rm.add_argument("path")
+    _add_client_args(rm)
+    rm.set_defaults(func=cmd_rm)
+
+    stat = sub.add_parser("stat", help="show file attributes")
+    stat.add_argument("path")
+    _add_client_args(stat)
+    stat.set_defaults(func=cmd_stat)
+
+    ls = sub.add_parser("ls", help="list a directory")
+    ls.add_argument("path", nargs="?", default="/")
+    _add_client_args(ls)
+    ls.set_defaults(func=cmd_ls)
+
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except (RPCError, ClientError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

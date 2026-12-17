@@ -127,5 +127,6 @@ class RPCClient:
                     error.get("message", "remote call failed"),
                     code=error.get("code", "REMOTE_ERROR"),
                     remote_traceback=error.get("traceback"),
+                    details=error.get("details"),
                 )
             return response.get("result")

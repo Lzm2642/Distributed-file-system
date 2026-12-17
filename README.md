@@ -1,139 +1,331 @@
 # 分布式文件系统（课程设计第六题）
 
-Python 3.10+ 实现，自研轻量 RPC。当前进度：**D1 骨架 + D2–D3 元数据持久化 + D4 数据节点 chunk 存储**。
+Python 3.10+ 实现，自研轻量 RPC。当前进度：**第一周 D1–D7、第二周 D8–D14 已收尾完成**
+（骨架 + RPC、元数据持久化、chunk 存储、客户端七个基本操作、单副本端到端联调、设计文档、
+双副本写复制管道与 MDS 副本表、读写租约管理器、客户端内存/磁盘缓存与写时失效、
+DN 心跳故障检测、降级写与待修复登记、T1–T5 故障测试与 kill_dn 脚本、
+D14 缺陷修复与操作日志字段补齐）。
 
 ## 已完成
 
 ### D1：骨架与 RPC 框架
 
-- 五进程拓扑骨架：元数据服务器 MDS、两个数据节点 DN、两个客户端服务；
+- 五进程拓扑：元数据服务器 MDS、两个数据节点 DN、两个客户端服务；
 - 长度前缀 + JSON 的 RPC 框架（线程池服务端、持久连接、超时、自动重连）；
-- 确定性故障注入层（延迟 / 抖动 / 按方法丢包），用于后续故障恢复测试；
-- 统一日志格式（控制台 + `logs/<component>.log`）；
-- 一键启动 / 停止 / 测试脚本。
+- 确定性故障注入层（延迟 / 抖动 / 按方法丢包）；
+- 统一日志格式（控制台 + `logs/<component>.log`）；一键启动 / 停止 / 测试脚本。
 
 ### D2–D3：元数据服务与持久化
 
-- inode 命名空间树：路径归一化、父子索引、目录/文件创建、删除、属性查询、目录列举；
+- inode 命名空间树：路径归一化、父子索引、`mkdir/create/delete/stat/list`；
 - WAL（`data/mds/wal.log`）：每次变更一条 JSON 记录，fsync 后才返回成功；
-- 快照（`data/mds/snapshot.json`）：原子写入（临时文件 + `os.replace`），记录覆盖的 seq；
-- 启动恢复：加载快照 → 回放 `seq > snapshot.seq` 的 WAL 记录 → 重新 checkpoint；
-- 自动 checkpoint（每 100 次变更）与显式 `checkpoint` RPC，关闭时也会 checkpoint；
-- WAL 尾部损坏检测与截断，保留损坏点之前的全部记录；
-- 并发安全：命名空间操作由 `RLock` 串行化，支持多客户端并发访问；
-- 预留 `update` 接口（size/version/chunks，version 单调不减），供 D8–D10 使用。
+- 快照（`data/mds/snapshot.json`）：原子写入，记录覆盖的 seq；
+- 启动恢复：加载快照 → 回放 `seq > snapshot.seq` 的 WAL → 重新 checkpoint；
+- 自动 checkpoint（每 100 次变更）/ 显式 `checkpoint` / 关闭时 checkpoint；
+- WAL 尾部损坏检测与截断；`RLock` 串行化保证多客户端并发安全；
+- `update` 接口：size/version/chunks/mtime/mode，version 单调不减。
 
 ### D4：数据节点 chunk 存储
 
-- 每个 chunk 保存为 `chunks/<chunk_id>.dat` + `chunks/<chunk_id>.meta.json`
-  （含 size、SHA-256、created）；
-- 两阶段写入：先写临时文件并 fsync，再原子 `os.replace`，最后写 sidecar；
-- 读取时校验 SHA-256，内容被篡改会抛出 `ChecksumMismatchError`（D15 修复用）；
-- `put_chunk` 支持客户端传入期望校验和，不匹配则拒绝写入且旧数据保持不变；
-- 重启恢复：扫描 `chunks/` 重建索引；sidecar 缺失/不一致时按实际内容重建；
-  清理残留临时文件与孤立 sidecar；
-- chunk id 白名单（`[A-Za-z0-9][A-Za-z0-9._-]{0,127}`）防止路径穿越；
-- chunk 上限默认 8MB（`DFS_MAX_CHUNK_BYTES` 可配），空 chunk 合法；
-- `delete_chunk` 幂等，支持重试。
+- `chunks/<chunk_id>.dat` + `chunks/<chunk_id>.meta.json`（size、SHA-256、created）；
+- 两阶段写入：临时文件 fsync → `os.replace` → 原子写 sidecar；
+- 读取时校验 SHA-256，被篡改抛 `ChecksumMismatchError`（D15 修复用）；
+- `put_chunk` 支持期望校验和，不匹配拒绝写入且旧数据保留；
+- 重启扫描重建索引；sidecar 缺失/不一致按实际内容重建；清理残留临时文件与孤立 sidecar；
+- chunk id 白名单防路径穿越；默认上限 8MB；`delete_chunk` 幂等。
 
-未实现（按计划在 D5、D8–D12 落地）：客户端文件操作、复制管道、
-客户端缓存、租约锁、心跳与故障恢复。
+### D5：客户端七个基本操作
+
+- `src/client/fs.py` 的 `DFSClient`：`mkdir / touch / write / read / rm / stat / ls`；
+- `write`：按 chunk 切分 → 逐块上传到 DN（带 checksum）→ 一次 `update` 提交元数据
+  （size、version+1、chunk 列表）→ 尽力删除旧版本 chunk；
+- `read`：按元数据取各 chunk、校验 SHA-256、拼接并核对总大小；
+- chunk 放置：按 `(inode_id + chunk_index) % 2` 在 dn1/dn2 间轮转（D8 起扩展为双副本）；
+- 上传失败或元数据提交失败时清理已上传的新 chunk；
+- `src/client/cli.py` 提供对应子命令。
+
+### D6：端到端单副本联调与操作日志
+
+- 统一操作日志 `logs/ops-<name>.log`，每行 JSON：
+  `{"ts","pid","op","file","ver","result","detail"}`，成功/失败都记录；
+- `scripts/demo_d5_d6.ps1`：对运行中集群执行完整演示并打印日志；
+- `tests/test_client_e2e.py`：9 项端到端测试（含 CLI 子命令、跨客户端读取、
+  整个集群重启后数据恢复、失败日志）。
+
+### D7：设计文档
+
+- `docs/design.md` 补齐：架构图、进程与端口、接口表（MDS/DN/客户端）、
+  一致性模型声明、WAL/快照恢复流程、chunk 写入/读取流程、操作日志格式、局限性。
+
+### D8–D9：双副本写复制管道与 MDS 副本表
+
+- `src/dn/replication.py`：主 → 从复制管道。`put_chunk` 新增可选参数
+  `pipeline`（下一跳列表 `{"dn_id","host","port"}`）；主副本先本地落盘 +
+  SHA-256 + fsync，再转发给下一跳并等待其 ack，只有下游完成 fsync 和校验后
+  才向上游返回 ack（两级 fsync）；
+- 下游失败或 ack 无效时主副本回滚删除本地 chunk 并抛 `ReplicationError`；
+  非法管道返回 `InvalidPipelineError`；`put_chunk` 回复新增 `dn_id`、
+  `replicas`（按 ack 顺序的副本链）、`fsynced`；
+- 客户端默认 `replicas=2`（`DEFAULT_REPLICATION`），`write` 只向主副本发起
+  请求并携带次副本管道，校验 ack 的副本列表与放置计划一致后才提交 MDS
+  元数据；任一环节失败则尽力删除所有已规划/已上传的新副本，旧元数据与旧数据
+  保持不变；
+- MDS 副本表：`MetadataStore` 按 inode 的 `chunks` 维护
+  `chunk_id -> {inode_id, version, index, size, checksum, replicas, primary}`，
+  随 `update` / `delete` 的 WAL 记录更新并在启动时由快照 + WAL 重建；新增
+  RPC `replica_table`、`get_replicas(chunk_id)`；
+- 双副本写入后两个 DN 上内容与校验和一致，读路径按副本顺序自动回退
+  （为 D12/D13 的 T3 提供基础）；
+- 覆盖写后旧版本全部副本被回收，副本表同步移除旧条目。
+
+### D10：文件锁/租约管理器
+
+- `src/mds/leases.py`：per-file 租约；`r` 租约共享（多读者可同时持有），`w` 租约独占
+  （与同 inode 的任何读写租约冲突）；内部使用单调时钟 deadline；
+- MDS RPC：`open(path, mode="r"|"w", client_id, ttl)` 返回
+  `{path, inode, version, chunk_replicas, lease}`；另有 `renew_lease`、
+  `release_lease`、`list_leases`、`sweep_leases`；
+- 冲突返回错误码 **`LEASE_BUSY`**，`RemoteError.details` 携带
+  `retry_after`（冲突租约剩余时间）、`inode_id`、`mode`、`holders`；
+  RPC 框架扩展为可透传异常 `wire_code` 与结构化 `details`；
+- 过期清扫：每次租约操作前惰性清理 + MDS 后台清扫线程（`--server.stop` 钩子关闭）；
+- `commit_write(file_id, version, chunks, lease_id, client_id)`：校验写租约与
+  `version == current+1`，提交后 version 单调 +1、自动释放写租约并广播失效；
+- 客户端写流程：`open(w)` 拿写租约（`LEASE_BUSY` 时按有界轮询自动重试）→ 上传
+  chunks（超过 TTL/2 自动 `renew_lease`）→ `commit_write`；任何失败都会释放租约，
+  `LEASE_BUSY` 不再造成永久占用；两客户端并发写串行化为版本 1/2，无半写、无死锁。
+
+### D11：客户端缓存与缓存一致性
+
+- `src/client/cache.py` 的 `ClientCache`：内存缓存 + 磁盘镜像
+  `cache/<client>/v<version>/inode-<inode_id>.bin|.json`（meta 含
+  path/inode/version/size/checksum/cached_at）；写入原子替换；
+- 读路径：先 `open(r)` 从 MDS 取最新版本（打开时版本校验）→ 查内存 → 查磁盘当前
+  版本并校验 size/SHA-256 → 命中直接返回；未命中才读 DN、校验并写回缓存；
+- 三级一致性保障全部实现：
+  1. **写时失效为主**：MDS `commit_write` / 文件 `delete` 向 `register_client`
+     注册的客户端失效端点推送 `invalidate(file_id, version)`，客户端清除内存条目与
+     该 inode 所有版本磁盘文件；写入者在提交成功后也清除自身缓存；
+  2. **版本号校验兜底**：每次折 `open` 返回的版本与缓存条目不一致即淘汰重取；
+  3. **TTL 过期兜底**：条目超过 `cache_ttl`（默认 5s，`DFS_CACHE_TTL`/`--cache-ttl`）
+     自动淘汰并回源 DN；
+- 每个 `DFSClient` 启动一个临时失效监听 RPC 并注册到 MDS（关闭时注销）；
+  `client1/client2` serve 进程也会注册并清理共享磁盘缓存目录；
+- 读操作日志新增 `detail.cache`（hit/miss）、`cache_source`
+  （memory/disk/dn）、`cache_reason`（cold/version_mismatch/ttl_expired/corrupt_cache）
+  及累计 `cache_hits/cache_misses/cache_hit_rate`；关闭时在组件日志输出缓存汇总；
+- `DFSClient.cache_stats()` 提供统计；T5 重启客户端可复用磁盘缓存，T6 写后失效后
+  再读拿到新版本。
+
+### D12：心跳故障检测、读故障切换、降级写与待修复副本
+
+- `src/mds/membership.py` 的 `DNMonitor`：DN 每 `DFS_HEARTBEAT_INTERVAL`（默认 1s）
+  向 MDS 发送 `heartbeat_dn(dn_id, host, port, chunks, total_bytes)`；MDS 记录
+  单调时钟 `last_seen` 与连续丢失次数，达到 `HEARTBEAT_MISS_LIMIT=3`（3s 无心跳）
+  标记 `dead` 并写 WARNING 日志；后台监控线程每 ≤0.2s 清扫，`dn_status` 可查
+  alive/dead、misses、heartbeat_age、reported_count 等；
+- DN 入口 `src/dn/server.py`：`--mds-host/--mds-port/--heartbeat-interval`（默认连
+  127.0.0.1:8000）；后台心跳线程重连自动恢复；首次/复活/收到 `needs_report` 时调用
+  `report_chunks(dn_id, chunks)` 上报启动扫描得到的 chunk 清单；
+  `start_all.ps1` 显式传入 MDS 地址；
+- 读故障切换：`read` 按 `chunks[].replicas` 顺序请求，连接失败/校验不符自动切换
+  下一存活副本（T3 验证 kill DN1 后读仍成功）；
+- 降级写：主副本管道转发失败（`ReplicationError`，主副本本地已回滚）且主副本
+  可达时，客户端重试只写主副本；chunk 元数据记录实际 `replicas=[primary]` 与
+  `pending_replicas=[secondary,...]`；`commit_write` 返回 `degraded/degraded_chunks`
+  并在副本表条目标记 `state="degraded"`；读操作日志记录
+  `degraded/pending_repairs`；
+- 待修复与副本补齐：`pending_repairs` RPC 列出降级 chunk；DN 重启上报后 MDS
+  `report_chunks` 对比副本表给出 reported/expected/missing/extra/checksum_mismatches，
+  `src/mds/repair.py` 的 `RepairManager.reconcile()` 让源 DN 通过
+  `replicate_chunk(chunk_id, target)` 把 chunk 直接复制到复活 DN（数据不经过 MDS），
+  成功后持久化 `chunks[].replicas`、清除 `pending_replicas`，副本表恢复 `healthy`；
+  `repair_now` 可手动触发对账修复。
+
+### D13：自动化故障测试 T1–T5 与故障注入脚本
+
+- 独立测试脚本（可单独运行或一键运行）：
+  - `tests/test_t1_concurrent_read.py`：两客户端并发读同一文件均成功、内容一致；
+  - `tests/test_t2_concurrent_write.py`：两客户端并发写同一文件，租约串行化，
+    version 单调为 1/2，无半写；
+  - `tests/test_t3_dn_failover_read.py`：杀 DN1 后心跳 3 次超时判死（`misses=3`），
+    客户端读自动切换 DN2 成功；
+  - `tests/test_t4_dn_restart_repair.py`：DN1 宕机时降级写并登记待修复，重启 DN1
+    上报 chunk 清单后自动从 DN2 补齐副本，元数据/副本表恢复健康；
+  - `tests/test_t5_client_restart_cache.py`：客户端重启复用磁盘缓存，版本升级后
+    打开时版本校验未命中并读取新数据；
+- `tests/fault_harness.py`：T1–T5 共享的进程内集群夹具（心跳间隔 0.15s、3 次超时，
+  自动等待 DN 注册与状态转换）；
+- `scripts/kill_dn.ps1`：读取 `run/pids.json` 杀死指定 `dn1`/`dn2` 进程并打印注入
+  与重启提示；
+- `scripts/run_t1_t5.ps1`：一键依次运行 T1–T5 五个测试脚本（`-PythonExe` 可指定
+  解释器）。
+
+### D14：缓冲收尾、缺陷修复与日志字段补齐
+
+- 关闭顺序修复：`src/mds/server.py` 与 `src/dn/server.py` 的 `main()` 先
+  `server.stop()`（停止 RPC、租约清扫、DN 监控与心跳线程）再 checkpoint/关闭
+  store，避免后台线程在 store 关闭后访问；测试夹具仍先停 server 再关 store；
+- 缓存兜底修复：`ClientCache.lookup` 在当前版本磁盘元数据缺失时会扫描同 inode
+  的旧版本残留，清理旧文件并记录 `cache_reason="version_mismatch"`（而非笼统
+  `cold`），同时清理空版本目录；T5 与缓存重启测试均断言该字段；
+- 操作日志字段补齐（`src/client/fs.py`）：
+  - `mkdir`：`inode, mode`；`touch`：`inode, size, created`；`stat`：`inode`；
+  - `write`：`inode, lease_id, bytes, chunks, replicas, notified,
+    invalidation_failed, degraded, pending_repairs`；
+  - `read`：`inode, bytes, chunks, cache, cache_source, cache_reason,
+    cache_hits, cache_misses, cache_hit_rate, cache_memory_hits,
+    cache_disk_hits, cache_stores`；
+  - `rm`：`inode, kind, chunks, chunk_copies, notified, invalidation_failed`；
+  - 所有日志继续保留固定字段 `ts, pid, op, file, ver, result`；
+- 新增 `tests/test_d14_operation_logs.py` 逐字段核对上述日志；全量 **101 项测试**
+  通过（见 `scripts/run_tests.ps1` 输出，可截图作为 D14 测试全绿凭证）；
+- D8–D14 第二周收尾清单：五进程可启动、双副本管道/副本表、租约与缓存一致性、
+  心跳判死与降级修复、T1–T5 一键脚本、日志字段与文档全部对齐。
+
+未实现（按计划在第三周落地）：D15 坏副本（校验和损坏）自动重建与 MDS 重启后
+租约/副本表状态恢复闭环、D16 全量 T1–T9 矩阵与截图归档、加分项（D19）。
 
 ## 目录结构
 
 ```
-dfs/
+Distributed-file-system/
 ├── src/
-│   ├── common/          # 配置、异常、日志
+│   ├── common/          # 配置、异常、日志、操作日志
 │   ├── rpc/             # framing / fault / server / client
 │   ├── mds/
 │   │   ├── server.py    # MDS 入口，注册 RPC 方法
 │   │   ├── metadata.py  # inode 树 + 命名空间操作（线程安全）
+│   │   ├── leases.py    # 读写租约、过期清扫、LEASE_BUSY + retry_after
+│   │   ├── clients.py   # 客户端失效端点注册表
+│   │   ├── membership.py  # DN 心跳成员表、3 次超时判死
+│   │   ├── repair.py    # 待修复副本对账与从源 DN 复制补齐
 │   │   └── persistence.py  # WAL + 快照原语
 │   ├── dn/
-│   │   ├── server.py    # DN 入口，注册 chunk RPC 方法
+│   │   ├── server.py    # DN 入口，chunk RPC + 心跳线程 + replicate_chunk
+│   │   ├── replication.py  # 主从复制管道：转发、ack 校验、回滚错误
 │   │   └── storage.py   # chunk 落盘、校验和、重启恢复
-│   └── client/cli.py    # 客户端 CLI + 客户端 RPC 服务
-├── tests/
-│   ├── test_rpc.py      # RPC 框架（17 项）
-│   ├── test_metadata.py # 命名空间与持久化（21 项）
-│   ├── test_mds_rpc.py  # MDS 端到端与重启恢复（5 项）
-│   ├── test_dn_storage.py # chunk 存储（15 项）
-│   └── test_dn_rpc.py   # DN 端到端与重启恢复（3 项）
-├── scripts/             # start_all / stop_all / run_tests
-├── docs/design.md       # 设计文档
+│   └── client/
+│       ├── fs.py        # DFSClient 客户端库（7 个操作 + 租约 + 缓存 + 降级写 + 操作日志）
+│       ├── cache.py     # 内存 + 磁盘 v<ver> 缓存、TTL、失效与命中率统计
+│       └── cli.py       # 命令行入口（文件操作 + serve + ping）
+├── tests/               # 101 项自动化测试
+│   ├── test_rpc.py              (17)
+│   ├── test_metadata.py         (23)
+│   ├── test_mds_rpc.py          (5)
+│   ├── test_dn_storage.py       (15)
+│   ├── test_dn_rpc.py           (3)
+│   ├── test_client_e2e.py       (9)
+│   ├── test_replication.py      (9)
+│   ├── test_leases.py           (6)
+│   ├── test_cache.py            (8)
+│   ├── fault_harness.py         # T1-T5 共享五进程夹具
+│   ├── test_t1_concurrent_read.py       (1)
+│   ├── test_t2_concurrent_write.py      (1)
+│   ├── test_t3_dn_failover_read.py      (1)
+│   ├── test_t4_dn_restart_repair.py     (1)
+│   ├── test_t5_client_restart_cache.py  (1)
+│   └── test_d14_operation_logs.py       (1)
+├── scripts/             # start_all / stop_all / run_tests / demo_d5_d6 / kill_dn / run_t1_t5
+├── docs/design.md       # 设计文档（D7 定稿）
 └── README.md
 ```
 
 ## 环境
 
-- Python 3.10 及以上（使用了 `X | None` 类型标注）；
-- 无第三方依赖，仅标准库；
+- Python 3.10 及以上；仅标准库，无第三方依赖；
 - Windows PowerShell 5.1 下验证。
 
-> 注意：如果 `python` 指向 Microsoft Store 的占位程序，脚本会静默失败。
-> 此时用 `-PythonExe` 传入真实解释器路径，例如：
+> 如果 `python` 指向 Microsoft Store 的占位程序，脚本会静默失败；用
+> `-PythonExe` 传入真实解释器路径，例如：
 > `scripts\start_all.ps1 -PythonExe "D:\miniconda3\python.exe"`。
 
 ## 进程与端口
 
 | 进程 | 角色 | 端口 | 启动命令 |
 |---|---|---|---|
-| mds | 元数据服务器（元数据落盘） | 8000 | `python -m src.mds.server --port 8000` |
-| dn1 | 数据节点 1（chunk 落盘） | 8001 | `python -m src.dn.server --dn-id dn1 --port 8001` |
-| dn2 | 数据节点 2（chunk 落盘） | 8002 | `python -m src.dn.server --dn-id dn2 --port 8002` |
+| mds | 元数据服务器（WAL + 快照 + 租约/副本表/心跳监控） | 8000 | `python -m src.mds.server --port 8000` |
+| dn1 | 数据节点 1（chunk 落盘 + 1s 心跳） | 8001 | `python -m src.dn.server --dn-id dn1 --port 8001 --mds-port 8000` |
+| dn2 | 数据节点 2（chunk 落盘 + 1s 心跳） | 8002 | `python -m src.dn.server --dn-id dn2 --port 8002 --mds-port 8000` |
 | client1 | 客户端服务（接收缓存失效） | 8011 | `python -m src.client.cli serve --name client1 --port 8011` |
 | client2 | 客户端服务 | 8012 | `python -m src.client.cli serve --name client2 --port 8012` |
 
-MDS 元数据默认存放于 `data/mds/`，DN chunk 默认存放于 `data/dn/<dn-id>/chunks/`；
-可用 `--data-dir` 或 `DFS_MDS_DATA` / `DFS_DN_ROOT` 覆盖，
-其余端口均可用环境变量覆盖（见 `src/common/config.py`）。
+数据目录：MDS `data/mds/`，DN `data/dn/<dn-id>/chunks/`（`--data-dir` 或
+`DFS_MDS_DATA` / `DFS_DN_ROOT` 覆盖）；其余端口见 `src/common/config.py`。
 
-## MDS RPC 接口（D2–D3）
+## 客户端 CLI（D5/D6）
 
-| 方法 | 参数 | 说明 |
+全局参数写在子命令之后：`--host`（默认 127.0.0.1）、`--mds-port`（8000）、
+`--dn1-port`（8001）、`--dn2-port`（8002）、`--name`（决定日志名，默认
+`client-cli`）、`--log-dir`（默认 `logs`）、`--cache-dir`（默认项目
+`cache/<name>`）、`--cache-ttl`（默认 5 秒）。
+`serve` 另有 `--cache-dir`、`--mds-host`、`--mds-port`（启动后向 MDS 注册失效端点）。
+
+| 子命令 | 用法 | 说明 |
 |---|---|---|
-| `ping` | - | 角色、pid、当前 seq、inode 数量 |
-| `echo` | `text` | 连通性自检 |
-| `mkdir` | `path, mode=0o755` | 创建目录（父目录必须存在） |
-| `create` | `path, mode=0o644` | 创建空文件 |
-| `delete` | `path` | 删除文件或空目录（不允许删除根） |
-| `stat` | `path` | 返回 inode 属性（id/size/version/mtime/chunks…） |
-| `list` | `path="/"` | 列出目录内容，按名称排序 |
-| `update` | `inode_id, fields` | 修改文件属性（size/version/chunks/mtime/mode） |
-| `checkpoint` | - | 立即写快照并清空 WAL，返回 seq/inode 数 |
+| `mkdir` | `mkdir /docs` | 创建目录 |
+| `touch` | `touch /docs/a.txt` | 创建空文件（已存在则返回原文件） |
+| `write` | `write /docs/a.txt --text "hi"` / `--file local.bin` / 标准输入 | 整文件覆盖写 |
+| `read` | `read /docs/a.txt` / `--out local.bin` | 输出到标准输出或保存到本地文件 |
+| `rm` | `rm /docs/a.txt` | 删除文件或空目录 |
+| `stat` | `stat /docs/a.txt` | JSON 输出 inode 属性（含 chunks/checksum/replicas） |
+| `ls` | `ls /docs` | 列出目录内容 |
+| `serve` | `serve --name client1 --port 8011` | 客户端 RPC 服务 |
+| `ping` | `ping all` | 健康检查 MDS / DN / 客户端 |
 
-路径规则：必须是绝对路径；`//a//b/` 归一化为 `/a/b`；拒绝 `..`；
-文件名 UTF-8 编码不超过 255 字节。
+示例：
 
-## DN RPC 接口（D4）
+```powershell
+python -m src.client.cli mkdir /docs --name client1
+python -m src.client.cli write /docs/a.txt --text "hello dfs" --name client1
+python -m src.client.cli read /docs/a.txt --name client1
+python -m src.client.cli stat /docs/a.txt --name client1
+python -m src.client.cli ls /docs --name client1
+python -m src.client.cli rm /docs/a.txt --name client1
+python -m src.client.cli rm /docs --name client1
+```
 
-chunk 数据以 **base64 字符串**传输（RPC 载荷是 JSON）。
+### 操作日志格式（D6）
 
-| 方法 | 参数 | 返回 |
-|---|---|---|
-| `ping` | - | 角色、dn_id、pid、chunk 数量、总字节数 |
-| `put_chunk` | `chunk_id, data(base64), checksum=None` | `{chunk_id,size,checksum,created}` |
-| `get_chunk` | `chunk_id` | `{chunk_id,size,checksum,data(base64)}` |
-| `delete_chunk` | `chunk_id` | `{chunk_id,deleted}`（幂等） |
-| `stat_chunk` | `chunk_id` | chunk 元数据 |
-| `list_chunks` | - | `{count,chunks:[...]}` |
-| `inventory` | - | `{count,total_bytes,chunks_dir}` |
+每次客户端文件操作追加一行到 `logs/ops-<name>.log`：
 
-错误码（`RemoteError.code`）：`InvalidChunkIdError`、`ChunkNotFoundError`、
-`ChecksumMismatchError`、`ChunkTooLargeError`、`InvalidChunkDataError`。
+```json
+{"ts":"2026-12-15T16:45:46.960","pid":45692,"op":"write","file":"/demo/hello.txt","ver":1,"result":"OK","detail":{"bytes":29,"chunks":1}}
+```
+
+- 固定字段：`ts`、`pid`、`op`、`file`、`ver`、`result`；`detail` 为附加信息；
+- 失败记录：`"result": "ERROR:<错误码>: <信息>"`，`ver` 为 `null`；
+- 同时以 `INFO` 级别写入 `logs/<name>.log`。
 
 ## 快速开始
 
 ```powershell
-# 1. 启动 5 个进程（自动做健康检查）
+# 1. 启动 5 个进程（自动健康检查）
 powershell -ExecutionPolicy Bypass -File scripts\start_all.ps1
 
 # 2. 手动健康检查
 python -m src.client.cli ping all
 
-# 3. 停止全部进程（MDS 会先 checkpoint）
+# 3. 端到端演示（D5/D6，自动打印操作日志）
+powershell -ExecutionPolicy Bypass -File scripts\demo_d5_d6.ps1
+
+# 4. 停止全部进程
 powershell -ExecutionPolicy Bypass -File scripts\stop_all.ps1
+```
+
+### D13 故障注入演示（运行中集群）
+
+```powershell
+# 杀 dn1（脚本打印 pid 与重启提示）；等待 3s 后 MDS dn_status 判死
+powershell -ExecutionPolicy Bypass -File scripts\kill_dn.ps1 -Name dn1
+python -c "from src.rpc.client import RPCClient; c=RPCClient('demo','127.0.0.1',8000); print(c.call('dn_status')); c.close()"
+
+# 读已有文件应自动切到 dn2；随后手动重启 dn1 会重新上报 chunk 并补齐待修复副本
+python -m src.client.cli read /demo/hello.txt --name client1
+python -m src.dn.server --dn-id dn1 --port 8001 --mds-port 8000
+
+# 一键运行 T1-T5 五个故障测试脚本
+powershell -ExecutionPolicy Bypass -File scripts\run_t1_t5.ps1
 ```
 
 ## 运行测试
@@ -144,37 +336,48 @@ powershell -ExecutionPolicy Bypass -File scripts\run_tests.ps1
 python -m unittest discover -s tests -t . -v
 ```
 
-当前共 **61 项测试**，覆盖：
+当前共 **101 项测试**，覆盖：
 
-- RPC：正常调用、kwargs/params、持久连接、512KB 大包、未知方法、远端异常、
-  参数错误、超时重连、连接失败、8 线程并发、故障延迟、全量丢包、按方法丢包、
-  故障配置可复现性；
-- 元数据：根目录、创建/查询/列举、路径归一化、非法路径、重名、缺失父目录、
-  非空目录删除、根删除保护、超长文件名、并发创建；
-- 持久化：快照往返、纯 WAL 回放（崩溃模拟）、快照+WAL 组合、WAL 尾部损坏截断、
-  inode id 续增、update 持久化、多次重启后 CRUD 结果一致；
-- 端到端（MDS）：RPC 建目录/建文件/查询/删除、MDS 重启后元数据恢复（含不 checkpoint
-  的崩溃场景）、错误码映射、多客户端共享命名空间；
-- chunk 存储：二进制往返、空 chunk、覆盖写、期望校验和（接受/拒绝且旧数据保留）、
-  幂等删除、缺失错误、列表与统计、非法 id、超限、重启恢复、sidecar 重建、
-  残留临时文件/孤立 sidecar 清理、读取时损坏检测、并发读写；
-- 端到端（DN）：base64 传输往返、list/inventory/ping、DN 重启后 chunk 恢复、
-  错误码映射。
+- RPC（17）：正常调用、持久连接、大包、远端异常、超时重连、并发、故障延迟/丢包；
+- 元数据（23）：命名空间操作、路径规则、错误场景、WAL 回放、快照往返、
+  损坏尾部截断、id 续增、update 持久化、副本表更新/删除/WAL 回放/快照恢复、并发创建；
+- MDS 端到端（5）：RPC 操作、重启恢复（含未 checkpoint 崩溃）、错误映射、多客户端；
+- chunk 存储（15）：往返、空 chunk、覆盖、期望校验和、幂等删除、非法 id、超限、
+  重启恢复、sidecar 重建、残留清理、损坏检测、并发；
+- DN 端到端（3）：base64 往返、统计、重启恢复、错误映射；
+- 客户端端到端（9）：七个操作、二进制多 chunk（64 字节分块）、双副本分布与
+  真实落盘核对、覆盖写版本递增与旧 chunk 回收、空文件、操作日志字段、
+  失败日志、跨客户端读取、整个集群重启后恢复、CLI 子命令全流程；
+- 复制管道（9）：主→从直连管道与 ack、两级 fsync、下游失败回滚主副本、
+  非法管道与校验和错误不落盘、客户端双副本写与 MDS 副本表对账、写覆盖时
+  副本表更新/删除、次副本宕机时降级写并登记待修复、主副本宕机时写回滚且
+  旧版本可读、单副本配置兼容、MDS 重启后副本表恢复；
+- 租约（6）：读租约共享与写冲突 `LEASE_BUSY + retry_after`、续约延长 deadline
+  与过期回收（T7）、属主校验/幂等释放/非法模式、`commit_write` 校验租约与
+  `version+1`、两客户端并发写串行化无死锁（T2）、写失败立即释放租约；
+- 客户端缓存（8）：内存/磁盘命中与 `cache/v<ver>/` 布局和命中率日志、
+  写后推送失效（T6）、关闭推送后版本号校验兜底、TTL 过期回源刷新、
+  客户端重启磁盘复用再遇版本升级（T5）、删除推送失效、磁盘缓存损坏检测
+  回源重建、两客户端并发读均成功（T1）；
+- 故障容错 T1–T5（5）：并发读、并发写租约串行、杀 DN1 心跳 3 次超时判死与读
+  故障切换、DN1 降级写登记待修复后重启上报并自动补齐副本、客户端重启磁盘缓存
+  复用与版本校验失效；
+- D14 收尾（1）：基本操作日志字段完整性与取值核对（mkdir/touch/write/read/
+  stat/ls/rm 的 inode、租约、副本、降级、通知与缓存命中率字段）。
 
 ## 崩溃恢复验证（手动）
 
 ```powershell
-# 1. 启动 MDS 并写入数据
+# MDS：写数据 → 杀进程 → 重启 → 查询仍在
 python -m src.mds.server --port 8000
 python -c "from src.rpc.client import RPCClient; c=RPCClient('demo','127.0.0.1',8000); c.call('mkdir', path='/demo'); c.call('create', path='/demo/a.txt'); c.close()"
-
-# 2. 直接杀掉 MDS 进程（模拟崩溃，WAL 中已有记录）
-# 3. 重新启动 MDS，然后查询
+# 杀掉 MDS 进程后重启，再执行：
 python -c "from src.rpc.client import RPCClient; c=RPCClient('demo','127.0.0.1',8000); print(c.call('stat', path='/demo/a.txt')); print(c.call('ping')); c.close()"
 ```
 
-实测结果：重启后 `/demo/a.txt` 完整恢复，`seq=2`，随后 `checkpoint` 生成
-`snapshot.json` 并把 `wal.log` 截断为 0 字节。
+DN 同理：`put_chunk` → 杀 DN → 重启 → `get_chunk` 成功，`chunks/` 下 `.dat`
+与 `.meta.json` 均保留。客户端库层另有自动化测试
+`test_data_and_metadata_survive_cluster_restart` 覆盖整个集群重启。
 
 ## 故障注入（实验用）
 
@@ -186,11 +389,34 @@ python -c "from src.rpc.client import RPCClient; c=RPCClient('demo','127.0.0.1',
 | `RPC_FAULT_DROP_METHODS` | 仅对指定方法丢包（逗号分隔） | `ping,echo` |
 | `RPC_FAULT_SEED` | 固定随机种子，保证可复现 | `42` |
 
-丢包模拟方式：服务端不返回响应并关闭连接，客户端表现为
-`RPCConnectionError`，下一次调用自动重连。
+丢包模拟：服务端不返回响应并关闭连接，客户端抛 `RPCConnectionError`，
+下次调用自动重连。
 
-## 下一步（D5）
+## 当前已知限制
 
-1. Client CLI：`mkdir/touch/write/read/rm/stat/ls` 七个基本操作；
-2. 端到端单副本联调：client → MDS（元数据）→ DN（chunk）；
-3. 统一操作日志。
+- 双副本写仅在“次副本失败且主副本仍可达”时降级为单副本写并登记待修复；
+  若主副本宕机则写请求仍失败并回滚（不自动改投其他节点）；待修复副本依赖
+  DN 重启后上报 `report_chunks` 触发补齐，若 DN 永不恢复则长期处于 degraded；
+- 降级写时若下游实际已写入但 ack 丢失，reconcile 会通过幂等 `put_chunk` 覆盖
+  修复，不校验已存在的残留副本；`report_chunks` 的 checksum_mismatches 目前只
+  记录在结果/日志中，坏副本自动重建在 D15 补齐；
+- DN 心跳检测基于时间阈值（间隔 x 丢失次数），不是逐次请求计数；网络抖动超过
+  阈值会被判死（随后心跳恢复即复活并重新上报）；租约与客户端失效注册表保存在
+  MDS 内存中，MDS 重启后总清空，依赖客户端重新 `open`/注册与版本校验兜底；
+- 租约过期仅在读写路径的 `open` 与释放/续约时强制，`rm/delete` 暂不参与租约
+  冲突；客户端自动重试 `LEASE_BUSY` 最长等待 `lease_wait_timeout`（默认 5s）；
+- 缓存 TTL 从写入缓存时起算，不做滑动续期；未实现 LRU/LFU 淘汰（D19 加分项）；
+  缓存目录按客户端名共享，跨集群数据目录复用前需清理 `cache/`；
+- 缓存失效推送是尽力而为：推送失败不影响已提交的元数据，客户端靠打开时版本
+  校验与 TTL 兜底；客户端已退出或 MDS 重启后未重新注册的端点在下次打开时自然
+  因版本不一致失效；
+- 整文件覆盖写：每次写入产生全新 chunk，旧 chunk 在提交后删除；
+- 主副本转发失败后仅回滚本地副本，下游若已写入但 ack 丢失，由客户端清理
+  尽力删除（客户端也失败时可能留下未被元数据引用的孤儿 chunk）；
+- MDS 单点（题目允许，与 GFS 一致）；
+- 未实现 `rename`、权限控制、目录递归删除。
+
+## 下一步（第三周 D15–D16）
+
+1. D15：恢复闭环（校验和损坏的坏副本检测与重建、MDS 重启后租约/副本表状态恢复）；
+2. D16：全量测试矩阵 T1–T9、固定随机种子、日志与截图归档。

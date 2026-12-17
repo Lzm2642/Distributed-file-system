@@ -205,6 +205,50 @@ class MetadataStoreTest(unittest.TestCase):
         with self.assertRaises(Exception):
             self.store.update(file_inode["id"], {"unknown": 1})
 
+    def test_replica_table_tracks_chunks_wal_replay_and_delete(self) -> None:
+        created = self.store.create("/r.bin")
+        chunks = [
+            {"index": 0, "chunk_id": "cr1", "size": 3, "checksum": "aa", "replicas": ["dn1", "dn2"]},
+            {"index": 1, "chunk_id": "cr2", "size": 4, "checksum": "bb", "replicas": ["dn2", "dn1"]},
+        ]
+        self.store.update(created["id"], {"size": 7, "version": 1, "chunks": chunks})
+        table = self.store.replica_table()
+        self.assertEqual(table["count"], 2)
+        entry = self.store.get_replicas("cr1")
+        self.assertEqual(entry["primary"], "dn1")
+        self.assertEqual(entry["replicas"], ["dn1", "dn2"])
+        self.assertEqual(entry["inode_id"], created["id"])
+        self.assertEqual(entry["version"], 1)
+        with self.assertRaises(NotFoundError):
+            self.store.get_replicas("missing")
+        self.store.simulate_crash()
+
+        reopened = self._open()
+        self.assertEqual(reopened.replica_table(), table)
+        new_chunks = [
+            {"index": 0, "chunk_id": "cr3", "size": 1, "checksum": "cc", "replicas": ["dn2", "dn1"]}
+        ]
+        reopened.update(created["id"], {"size": 1, "version": 2, "chunks": new_chunks})
+        self.assertEqual(
+            [e["chunk_id"] for e in reopened.replica_table()["chunks"]], ["cr3"]
+        )
+        reopened.delete("/r.bin")
+        self.assertEqual(reopened.replica_table()["count"], 0)
+
+    def test_replica_table_survives_snapshot(self) -> None:
+        created = self.store.create("/s.bin")
+        chunks = [
+            {"index": 0, "chunk_id": "cs1", "size": 5, "checksum": "dd", "replicas": ["dn1", "dn2"]}
+        ]
+        self.store.update(created["id"], {"size": 5, "version": 1, "chunks": chunks})
+        self.store.checkpoint()
+        expected = self.store.replica_table()
+        self.store.close()
+
+        reopened = self._open()
+        self.assertEqual(reopened.replica_table(), expected)
+        self.assertEqual(reopened.get_replicas("cs1")["replicas"], ["dn1", "dn2"])
+
     def test_crud_survives_multiple_restarts(self) -> None:
         self.store.mkdir("/p")
         self.store.close()

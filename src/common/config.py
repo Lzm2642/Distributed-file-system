@@ -42,9 +42,15 @@ CLIENT_PORTS = {
 DEFAULT_REPLICATION = 2
 CHUNK_SIZE = int(os.environ.get("DFS_CHUNK_SIZE", str(1024 * 1024)))
 LEASE_TTL_SECONDS = float(os.environ.get("DFS_LEASE_TTL", "10.0"))
+LEASE_SWEEP_INTERVAL = float(os.environ.get("DFS_LEASE_SWEEP_INTERVAL", "0.5"))
+LEASE_RETRY_TIMEOUT = float(os.environ.get("DFS_LEASE_RETRY_TIMEOUT", "5.0"))
+LEASE_RETRY_POLL = float(os.environ.get("DFS_LEASE_RETRY_POLL", "0.05"))
+CACHE_TTL_SECONDS = float(os.environ.get("DFS_CACHE_TTL", "5.0"))
+INVALIDATE_TIMEOUT = float(os.environ.get("DFS_INVALIDATE_TIMEOUT", "1.0"))
 
 HEARTBEAT_INTERVAL = float(os.environ.get("DFS_HEARTBEAT_INTERVAL", "1.0"))
 HEARTBEAT_MISS_LIMIT = int(os.environ.get("DFS_HEARTBEAT_MISSES", "3"))
+REPAIR_TIMEOUT = float(os.environ.get("DFS_REPAIR_TIMEOUT", "5.0"))
 
 
 def ensure_dir(path: str) -> str:

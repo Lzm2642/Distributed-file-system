@@ -61,6 +61,10 @@ class DirectoryNotEmptyError(MetadataError):
     code = "DIRECTORY_NOT_EMPTY"
 
 
+class VersionConflictError(MetadataError):
+    code = "VERSION_CONFLICT"
+
+
 @dataclass
 class Inode:
     id: int
@@ -131,6 +135,7 @@ class MetadataStore:
         self._lock = threading.RLock()
         self._inodes: dict[int, Inode] = {}
         self._children: dict[int, dict[str, int]] = {}
+        self._replicas: dict[str, dict] = {}
         self._next_id = ROOT_ID + 1
         self._seq = 0
         self._ops_since_checkpoint = 0
@@ -168,6 +173,7 @@ class MetadataStore:
                 continue
             replayed += 1
 
+        self._rebuild_replica_table()
         if replayed or snapshot is None:
             self.logger.info("replayed %s WAL records", replayed)
             self._checkpoint_locked()
@@ -278,6 +284,17 @@ class MetadataStore:
             inode = self._lookup(norm)
             return self._public(inode, path=norm)
 
+    def stat_by_id(self, inode_id: int) -> dict:
+        with self._lock:
+            try:
+                iid = int(inode_id)
+            except (TypeError, ValueError) as exc:
+                raise MetadataError(f"invalid inode id: {inode_id!r}") from exc
+            inode = self._inodes.get(iid)
+            if inode is None:
+                raise NotFoundError(f"no such inode: {inode_id}")
+            return self._public(inode)
+
     def list_dir(self, path: str) -> dict:
         with self._lock:
             norm = self.normalize_path(path)
@@ -291,6 +308,93 @@ class MetadataStore:
                     self._public(self._inodes[child_id], path=f"{prefix}/{name}")
                 )
             return {"path": norm, "entries": entries}
+
+    @staticmethod
+    def _copy_replica_entry(entry: dict) -> dict:
+        copied = dict(entry)
+        copied["replicas"] = list(entry.get("replicas") or [])
+        copied["pending_replicas"] = list(entry.get("pending_replicas") or [])
+        return copied
+
+    def replica_table(self) -> dict:
+        with self._lock:
+            entries = [
+                self._copy_replica_entry(self._replicas[cid])
+                for cid in sorted(self._replicas)
+            ]
+            return {"count": len(entries), "chunks": entries}
+
+    def get_replicas(self, chunk_id: str) -> dict:
+        with self._lock:
+            entry = self._replicas.get(str(chunk_id))
+            if entry is None:
+                raise NotFoundError(f"no replicas recorded for chunk: {chunk_id}")
+            return self._copy_replica_entry(entry)
+
+    def pending_repairs(self) -> list[dict]:
+        with self._lock:
+            return [
+                self._copy_replica_entry(self._replicas[cid])
+                for cid in sorted(self._replicas)
+                if self._replicas[cid].get("pending_replicas")
+            ]
+
+    def update_chunk_replicas(
+        self,
+        chunk_id: str,
+        replicas: list[str],
+        pending_replicas: list[str] | None = None,
+    ) -> dict:
+        """Persist a chunk's replica placement without changing file version."""
+        with self._lock:
+            entry = self._replicas.get(str(chunk_id))
+            if entry is None:
+                raise NotFoundError(f"no replicas recorded for chunk: {chunk_id}")
+            inode = self._inodes.get(int(entry["inode_id"]))
+            if inode is None:
+                raise NotFoundError(f"missing inode {entry['inode_id']} for chunk {chunk_id}")
+            if not isinstance(replicas, list) or not replicas:
+                raise MetadataError("replicas must be a non-empty list")
+            clean_replicas: list[str] = []
+            for dn_id in replicas:
+                text = str(dn_id)
+                if text not in clean_replicas:
+                    clean_replicas.append(text)
+            clean_pending: list[str] = []
+            for dn_id in pending_replicas or []:
+                text = str(dn_id)
+                if text not in clean_replicas and text not in clean_pending:
+                    clean_pending.append(text)
+
+            new_chunks: list[dict] = []
+            changed = False
+            for chunk in inode.chunks or []:
+                if isinstance(chunk, dict):
+                    item = dict(chunk)
+                    if item.get("chunk_id") == str(chunk_id):
+                        item["replicas"] = clean_replicas
+                        if clean_pending:
+                            item["pending_replicas"] = clean_pending
+                        else:
+                            item.pop("pending_replicas", None)
+                        changed = True
+                    new_chunks.append(item)
+                else:
+                    new_chunks.append(chunk)
+            if not changed:
+                raise NotFoundError(
+                    f"chunk {chunk_id} not found in inode {inode.id}"
+                )
+            record = {
+                "seq": self._seq + 1,
+                "ts": time.time(),
+                "op": "update",
+                "id": inode.id,
+                "fields": {"chunks": new_chunks, "mtime": inode.mtime},
+            }
+            self._apply_record(record)
+            self._append(record)
+            return self._copy_replica_entry(self._replicas[str(chunk_id)])
 
     @property
     def seq(self) -> int:
@@ -466,6 +570,7 @@ class MetadataStore:
             self._children.get(inode.parent_id, {}).pop(inode.name, None)
             self._children.pop(inode.id, None)
             del self._inodes[inode.id]
+            self._drop_replicas_for_inode(inode.id)
         elif op == "update":
             inode = self._inodes.get(int(record.get("id", 0)))
             if inode is None:
@@ -473,9 +578,54 @@ class MetadataStore:
             for key, value in (record.get("fields") or {}).items():
                 if key in UPDATABLE_FIELDS:
                     setattr(inode, key, value)
+            self._sync_replicas_for_inode(inode)
         else:
             raise MetadataError(f"unknown WAL operation: {op!r}")
         self._seq = max(self._seq, seq)
+
+    def _rebuild_replica_table(self) -> None:
+        self._replicas = {}
+        for inode in self._inodes.values():
+            if inode.kind == "file":
+                self._sync_replicas_for_inode(inode)
+
+    def _drop_replicas_for_inode(self, inode_id: int) -> None:
+        stale = [
+            chunk_id
+            for chunk_id, entry in self._replicas.items()
+            if int(entry.get("inode_id", 0)) == int(inode_id)
+        ]
+        for chunk_id in stale:
+            del self._replicas[chunk_id]
+
+    def _sync_replicas_for_inode(self, inode: Inode) -> None:
+        self._drop_replicas_for_inode(inode.id)
+        if inode.kind != "file":
+            return
+        for chunk in inode.chunks or []:
+            if not isinstance(chunk, dict):
+                continue
+            chunk_id = chunk.get("chunk_id")
+            if not isinstance(chunk_id, str) or not chunk_id:
+                continue
+            replicas = [str(item) for item in (chunk.get("replicas") or [])]
+            pending: list[str] = []
+            for item in chunk.get("pending_replicas") or []:
+                text = str(item)
+                if text not in replicas and text not in pending:
+                    pending.append(text)
+            self._replicas[chunk_id] = {
+                "chunk_id": chunk_id,
+                "inode_id": inode.id,
+                "version": inode.version,
+                "index": chunk.get("index"),
+                "size": chunk.get("size"),
+                "checksum": chunk.get("checksum"),
+                "primary": replicas[0] if replicas else None,
+                "replicas": replicas,
+                "pending_replicas": pending,
+                "state": "degraded" if pending else "healthy",
+            }
 
     def _ensure_open(self) -> None:
         if self._closed:

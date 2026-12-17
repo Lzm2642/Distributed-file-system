@@ -79,6 +79,8 @@ class RPCServer:
         self._tcp = _ThreadedTCPServer((host, port), _RequestHandler)
         self._tcp.owner = self  # type: ignore[attr-defined]
         self._thread: threading.Thread | None = None
+        self._shutdown_hooks: list[Callable[[], None]] = []
+        self._hooks_ran = False
 
     # ------------------------------------------------------------------ info
     @property
@@ -111,6 +113,9 @@ class RPCServer:
     def set_fault(self, fault: FaultConfig) -> None:
         self.fault = fault
         self.logger.warning("fault configuration replaced: %s", fault.describe())
+
+    def add_shutdown_hook(self, hook: Callable[[], None]) -> None:
+        self._shutdown_hooks.append(hook)
 
     # -------------------------------------------------------------- dispatch
     def dispatch(self, request: dict) -> dict | None:
@@ -145,17 +150,28 @@ class RPCServer:
             return {"id": request_id, "ok": True, "result": result}
         except Exception as exc:  # noqa: BLE001 - report every failure to the caller
             self.logger.exception("handler %s failed (id=%s)", method, request_id)
+            code = getattr(exc, "wire_code", None) or type(exc).__name__
             return self._error(
-                request_id, type(exc).__name__, str(exc), traceback.format_exc()
+                request_id,
+                code,
+                str(exc),
+                traceback.format_exc(),
+                getattr(exc, "details", None),
             )
 
     @staticmethod
     def _error(
-        request_id: Any, code: str, message: str, tb: str | None = None
+        request_id: Any,
+        code: str,
+        message: str,
+        tb: str | None = None,
+        details: dict | None = None,
     ) -> dict:
         error: dict[str, Any] = {"code": code, "message": message}
         if tb:
             error["traceback"] = tb
+        if isinstance(details, dict) and details:
+            error["details"] = details
         return {"id": request_id, "ok": False, "error": error}
 
     # -------------------------------------------------------------- lifecycle
@@ -185,4 +201,11 @@ class RPCServer:
             self._tcp.shutdown()
             self._thread.join(timeout=3.0)
         self._tcp.server_close()
+        if not self._hooks_ran:
+            self._hooks_ran = True
+            for hook in self._shutdown_hooks:
+                try:
+                    hook()
+                except Exception:  # noqa: BLE001 - shutdown continues for every hook
+                    self.logger.exception("shutdown hook failed for %s", self.component)
         self.logger.info("%s RPC server stopped", self.component)

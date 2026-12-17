@@ -25,12 +25,14 @@ class RPCError(DFSError):
         *,
         code: str | None = None,
         remote_traceback: str | None = None,
+        details: dict | None = None,
     ) -> None:
         super().__init__(message)
         if code is not None:
             self.code = code
         self.message = message
         self.remote_traceback = remote_traceback
+        self.details = dict(details) if isinstance(details, dict) else {}
 
     def __str__(self) -> str:
         if self.message:
