@@ -339,6 +339,67 @@ class MetadataStore:
                 if self._replicas[cid].get("pending_replicas")
             ]
 
+    def mark_chunk_pending(self, chunk_id: str, dn_ids: list[str]) -> dict:
+        """Move replica(s) out of the healthy list into pending_replicas."""
+        with self._lock:
+            entry = self._replicas.get(str(chunk_id))
+            if entry is None:
+                raise NotFoundError(f"no replicas recorded for chunk: {chunk_id}")
+            inode = self._inodes.get(int(entry["inode_id"]))
+            if inode is None:
+                raise NotFoundError(
+                    f"missing inode {entry['inode_id']} for chunk {chunk_id}"
+                )
+            targets: list[str] = []
+            for item in dn_ids or []:
+                text = str(item)
+                if text and text not in targets:
+                    targets.append(text)
+            current_replicas = list(entry.get("replicas") or [])
+            current_pending = list(entry.get("pending_replicas") or [])
+            new_replicas = [
+                dn_id for dn_id in current_replicas if dn_id not in targets
+            ]
+            new_pending = list(current_pending)
+            for target in targets:
+                if target not in new_replicas and target not in new_pending:
+                    new_pending.append(target)
+            if (
+                new_replicas == current_replicas
+                and new_pending == current_pending
+            ):
+                return self._copy_replica_entry(entry)
+
+            new_chunks: list[dict] = []
+            changed = False
+            for chunk in inode.chunks or []:
+                if isinstance(chunk, dict):
+                    item = dict(chunk)
+                    if item.get("chunk_id") == str(chunk_id):
+                        item["replicas"] = new_replicas
+                        if new_pending:
+                            item["pending_replicas"] = new_pending
+                        else:
+                            item.pop("pending_replicas", None)
+                        changed = True
+                    new_chunks.append(item)
+                else:
+                    new_chunks.append(chunk)
+            if not changed:
+                raise NotFoundError(
+                    f"chunk {chunk_id} not found in inode {inode.id}"
+                )
+            record = {
+                "seq": self._seq + 1,
+                "ts": time.time(),
+                "op": "update",
+                "id": inode.id,
+                "fields": {"chunks": new_chunks, "mtime": inode.mtime},
+            }
+            self._apply_record(record)
+            self._append(record)
+            return self._copy_replica_entry(self._replicas[str(chunk_id)])
+
     def update_chunk_replicas(
         self,
         chunk_id: str,

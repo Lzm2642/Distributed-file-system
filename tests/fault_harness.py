@@ -35,17 +35,30 @@ class FaultClusterTestCase(unittest.TestCase):
             f"DN heartbeats not registered: {self._dn_status()}",
         )
 
-    def _start_mds(self):
+    def _start_mds(self, *, port: int = 0, data_dir: str | None = None):
         server = build_mds(
             "127.0.0.1",
-            0,
-            data_dir=os.path.join(self.root, "mds"),
+            port,
+            data_dir=data_dir or os.path.join(self.root, "mds"),
             heartbeat_interval=self.heartbeat_interval,
             heartbeat_miss_limit=self.heartbeat_miss_limit,
         )
         server.start()
         self.addCleanup(self._stop_server, server)
         return server
+
+    def _restart_mds(self, *, crash: bool = False):
+        old = self.mds
+        port = old.port
+        data_dir = os.path.join(self.root, "mds")
+        old._test_stopped = True
+        old.stop()
+        if crash:
+            old.store.simulate_crash()
+        else:
+            old.store.close()
+        self.mds = self._start_mds(port=port, data_dir=data_dir)
+        return self.mds
 
     def _start_dn(self, dn_id: str, *, data_dir: str | None = None):
         server = build_dn(

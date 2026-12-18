@@ -14,7 +14,9 @@ A lease is a time-bounded grant stored in memory:
 """
 from __future__ import annotations
 
+import json
 import logging
+import os
 import threading
 import time
 import uuid
@@ -105,13 +107,120 @@ class LeaseManager:
         default_ttl: float = LEASE_TTL_SECONDS,
         *,
         logger: logging.Logger | None = None,
+        state_path: str | None = None,
     ) -> None:
         self.default_ttl = max(float(default_ttl), 0.01)
         self.logger = logger or logging.getLogger("mds.leases")
+        self.state_path = state_path
         self._lock = threading.RLock()
         self._leases: dict[str, Lease] = {}
         self._sweeper: threading.Thread | None = None
         self._stop_event = threading.Event()
+        self._load_state()
+
+    # ------------------------------------------------------------ durability
+    def _load_state(self) -> None:
+        if not self.state_path or not os.path.exists(self.state_path):
+            return
+        try:
+            with open(self.state_path, "r", encoding="utf-8") as fh:
+                payload = json.load(fh)
+        except (OSError, json.JSONDecodeError) as exc:
+            self.logger.warning(
+                "cannot read lease state %s: %s", self.state_path, exc
+            )
+            return
+        items = payload.get("leases") if isinstance(payload, dict) else None
+        if not isinstance(items, list):
+            self.logger.warning(
+                "ignoring invalid lease state %s: missing leases list",
+                self.state_path,
+            )
+            return
+        now_mono = time.monotonic()
+        wall_now = time.time()
+        restored = 0
+        with self._lock:
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    lease_id = str(item["lease_id"])
+                    inode_id = int(item["inode_id"])
+                    owner = str(item["owner"])
+                    mode = normalize_mode(item["mode"])
+                    ttl = self._ttl(item.get("ttl"))
+                    expires_wall = float(item["expires_at"])
+                    acquired_wall = float(item.get("acquired_at", wall_now))
+                except (KeyError, TypeError, ValueError, LeaseError) as exc:
+                    self.logger.warning(
+                        "skipping invalid persisted lease in %s: %s",
+                        self.state_path, exc,
+                    )
+                    continue
+                remaining = expires_wall - wall_now
+                if remaining <= 0 or lease_id in self._leases:
+                    continue
+                self._leases[lease_id] = Lease(
+                    lease_id=lease_id,
+                    inode_id=inode_id,
+                    owner=owner,
+                    mode=mode,
+                    ttl=ttl,
+                    acquired_mono=now_mono - max(0.0, wall_now - acquired_wall),
+                    expires_mono=now_mono + remaining,
+                    acquired_wall=acquired_wall,
+                )
+                restored += 1
+        if restored:
+            self.logger.info(
+                "restored %d active lease(s) from %s", restored, self.state_path
+            )
+
+    def _save_locked(self) -> None:
+        if not self.state_path:
+            return
+        wall_now = time.time()
+        now_mono = time.monotonic()
+        items = []
+        for lease in self._leases.values():
+            remaining = max(0.0, lease.expires_mono - now_mono)
+            items.append(
+                {
+                    "lease_id": lease.lease_id,
+                    "inode_id": lease.inode_id,
+                    "owner": lease.owner,
+                    "mode": lease.mode,
+                    "ttl": lease.ttl,
+                    "acquired_at": lease.acquired_wall,
+                    "expires_at": wall_now + remaining,
+                }
+            )
+        payload = {
+            "version": 1,
+            "saved_at": wall_now,
+            "leases": items,
+        }
+        directory = os.path.dirname(self.state_path) or "."
+        tmp_path = (
+            f"{self.state_path}.tmp-{os.getpid()}-"
+            f"{threading.get_ident()}-{uuid.uuid4().hex[:6]}"
+        )
+        try:
+            os.makedirs(directory, exist_ok=True)
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False, separators=(",", ":"))
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, self.state_path)
+        except OSError as exc:
+            self.logger.warning(
+                "failed to persist lease state %s: %s", self.state_path, exc
+            )
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
     # ------------------------------------------------------------ lifecycle
     def start_sweeper(self, interval: float = LEASE_SWEEP_INTERVAL) -> None:
@@ -169,6 +278,7 @@ class LeaseManager:
                     for lease in expired
                 ),
             )
+            self._save_locked()
 
     # ------------------------------------------------------------- public API
     def acquire(
@@ -230,6 +340,7 @@ class LeaseManager:
                 acquired_wall=time.time(),
             )
             self._leases[lease.lease_id] = lease
+            self._save_locked()
             self.logger.info(
                 "lease acquired id=%s inode=%s mode=%s owner=%s ttl=%.3fs",
                 lease.lease_id, inode_id, mode, owner, lease_ttl,
@@ -257,6 +368,7 @@ class LeaseManager:
                 )
             lease.ttl = self._ttl(ttl if ttl is not None else lease.ttl)
             lease.expires_mono = now + lease.ttl
+            self._save_locked()
             self.logger.info(
                 "lease renewed id=%s inode=%s owner=%s ttl=%.3fs",
                 lease.lease_id, lease.inode_id, lease.owner, lease.ttl,
@@ -275,6 +387,7 @@ class LeaseManager:
                     f"lease {lease_id} is owned by {lease.owner!r}, not {owner!r}"
                 )
             del self._leases[lease.lease_id]
+            self._save_locked()
             self.logger.info(
                 "lease released id=%s inode=%s mode=%s owner=%s",
                 lease.lease_id, lease.inode_id, lease.mode, lease.owner,

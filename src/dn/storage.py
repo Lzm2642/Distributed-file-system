@@ -216,6 +216,61 @@ class DNStore:
                 )
             return data, meta.to_dict()
 
+    def verify_chunk(self, chunk_id: str) -> dict:
+        """Recompute the on-disk checksum without raising on corruption."""
+        chunk_id = self._validate_chunk_id(chunk_id)
+        with self._lock:
+            meta = self._chunks.get(chunk_id)
+            if meta is None:
+                return {
+                    "chunk_id": chunk_id,
+                    "present": False,
+                    "ok": False,
+                    "reason": "missing",
+                    "expected": None,
+                    "actual": None,
+                    "size": 0,
+                }
+            path = self._chunk_path(chunk_id)
+            if not os.path.exists(path):
+                self._chunks.pop(chunk_id, None)
+                return {
+                    "chunk_id": chunk_id,
+                    "present": False,
+                    "ok": False,
+                    "reason": "missing",
+                    "expected": meta.checksum,
+                    "actual": None,
+                    "size": 0,
+                }
+            try:
+                size = os.path.getsize(path)
+                actual = self._checksum_file(path)
+            except OSError as exc:
+                return {
+                    "chunk_id": chunk_id,
+                    "present": False,
+                    "ok": False,
+                    "reason": f"unreadable: {exc}",
+                    "expected": meta.checksum,
+                    "actual": None,
+                    "size": 0,
+                }
+            reason = None
+            if size != meta.size:
+                reason = "size_mismatch"
+            elif actual != meta.checksum:
+                reason = "checksum_mismatch"
+            return {
+                "chunk_id": chunk_id,
+                "present": True,
+                "ok": reason is None,
+                "reason": reason,
+                "expected": meta.checksum,
+                "actual": actual,
+                "size": size,
+            }
+
     def delete_chunk(self, chunk_id: str) -> dict:
         chunk_id = self._validate_chunk_id(chunk_id)
         with self._lock:

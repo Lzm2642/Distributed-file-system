@@ -42,24 +42,28 @@ class _RequestHandler(socketserver.BaseRequestHandler):
     def handle(self) -> None:
         owner: "RPCServer" = self.server.owner  # type: ignore[attr-defined]
         sock: socket.socket = self.request
+        owner._register_connection(sock)
         try:
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        except OSError:
-            pass
-        while True:
             try:
-                request = recv_message(sock)
-            except (ConnectionClosedError, FrameError, OSError):
-                break
-            response = owner.dispatch(request)
-            if response is None:
-                # Fault injection asked us to behave like a lost packet:
-                # close the connection without sending anything back.
-                break
-            try:
-                send_message(sock, response)
-            except (FrameError, OSError):
-                break
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            while True:
+                try:
+                    request = recv_message(sock)
+                except (ConnectionClosedError, FrameError, OSError):
+                    break
+                response = owner.dispatch(request)
+                if response is None:
+                    # Fault injection asked us to behave like a lost packet:
+                    # close the connection without sending anything back.
+                    break
+                try:
+                    send_message(sock, response)
+                except (FrameError, OSError):
+                    break
+        finally:
+            owner._unregister_connection(sock)
 
 
 class RPCServer:
@@ -81,6 +85,8 @@ class RPCServer:
         self._thread: threading.Thread | None = None
         self._shutdown_hooks: list[Callable[[], None]] = []
         self._hooks_ran = False
+        self._connections: set[socket.socket] = set()
+        self._connections_lock = threading.Lock()
 
     # ------------------------------------------------------------------ info
     @property
@@ -116,6 +122,28 @@ class RPCServer:
 
     def add_shutdown_hook(self, hook: Callable[[], None]) -> None:
         self._shutdown_hooks.append(hook)
+
+    def _register_connection(self, sock: socket.socket) -> None:
+        with self._connections_lock:
+            self._connections.add(sock)
+
+    def _unregister_connection(self, sock: socket.socket) -> None:
+        with self._connections_lock:
+            self._connections.discard(sock)
+
+    def _close_connections(self) -> None:
+        with self._connections_lock:
+            connections = list(self._connections)
+            self._connections.clear()
+        for sock in connections:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
 
     # -------------------------------------------------------------- dispatch
     def dispatch(self, request: dict) -> dict | None:
@@ -201,6 +229,7 @@ class RPCServer:
             self._tcp.shutdown()
             self._thread.join(timeout=3.0)
         self._tcp.server_close()
+        self._close_connections()
         if not self._hooks_ran:
             self._hooks_ran = True
             for hook in self._shutdown_hooks:

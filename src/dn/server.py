@@ -155,6 +155,10 @@ def build_server(
         return store.delete_chunk(chunk_id)
 
     @server.method
+    def verify_chunk(chunk_id):
+        return store.verify_chunk(chunk_id)
+
+    @server.method
     def stat_chunk(chunk_id):
         return store.stat_chunk(chunk_id)
 
@@ -242,7 +246,18 @@ def build_server(
                         total_bytes=inventory["total_bytes"],
                     )
                     if reply.get("needs_report") or not reported_once:
-                        chunks = store.list_chunks()["chunks"]
+                        chunks = []
+                        for item in store.list_chunks()["chunks"]:
+                            verified = store.verify_chunk(item["chunk_id"])
+                            if not verified.get("present"):
+                                continue
+                            chunks.append(
+                                {
+                                    "chunk_id": item["chunk_id"],
+                                    "size": verified.get("size", item.get("size")),
+                                    "checksum": verified.get("actual"),
+                                }
+                            )
                         report = client.call(
                             "report_chunks", dn_id=dn_id, chunks=chunks
                         )

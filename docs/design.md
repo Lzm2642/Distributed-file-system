@@ -1,9 +1,9 @@
 # 设计文档
 
-> 状态：第一周 D1–D7、第二周 D8–D14 已收尾完成（双副本复制管道与 MDS 副本表、
-> 读写租约管理器、客户端缓存与写时失效、DN 心跳故障检测、降级写与待修复
-> 副本修复、T1–T5 故障测试、D14 缺陷修复与日志字段补齐）。
-> D17–D18 在此基础上补充关键机制的代码级说明。
+> 状态：三周计划 D1–D16 全部完成（第一周骨架/持久化/基本操作；第二周双副本管道、
+> 副本表、租约、缓存、心跳/降级写/修复、T1–T5、D14 收尾；第三周 D15 恢复闭环与
+> MDS 重启租约恢复、D16 T1–T9 矩阵测试报告）。D17–D18 可在此基础上补充关键
+> 机制的代码级说明。
 
 ## 1. 系统架构
 
@@ -74,7 +74,10 @@
 | `heartbeat_dn` | `dn_id, host, port, chunks, total_bytes` | DN 心跳登记/续活，返回 `needs_report`（D12） |
 | `report_chunks` | `dn_id, chunks[]` | DN 启动/恢复后上报 chunk 清单，返回 reconciled summary 并触发修复（D12） |
 | `dn_status` | `dn_id=None` | 查询全部/单个 DN 的 alive/dead/misses/reported 状态（D12） |
-| `pending_repairs` / `repair_now` | - | 查看待修复降级副本 / 手动触发一次对账修复（D12） |
+| `pending_repairs` / `repair_now` | - / `scrub=True` | 查看待修复降级副本 / 触发一次对账；默认同时 verify+重建坏副本（D12/D15） |
+| `scrub_chunks` | - | 对副本表全部存活副本执行 `verify_chunk` 并修复 bad/missing（D15） |
+| `report_bad_replica` | `chunk_id, dn_id, reason` | 读路径上报坏副本：移入 pending 并立即从健康副本重建（D15） |
+| `repair_history` | `limit=100` | 返回修复历史事件 `detected_bad_replica/repaired/repair_failed`（D15） |
 | `checkpoint` | - | 立即写快照并清空 WAL |
 
 路径规则：绝对路径；折叠 `//` 与 `.`；拒绝 `..`；名称 ≤255 字节。
@@ -97,6 +100,7 @@ chunk 正文以 base64 字符串经 JSON 传输。
 | `stat_chunk` | `chunk_id` | chunk 元数据 |
 | `list_chunks` | - | 全部 chunk 元数据（按 id 排序） |
 | `inventory` | - | 数量与总字节数 |
+| `verify_chunk` | `chunk_id` | 重算磁盘 checksum，返回 `present/ok/reason/expected/actual/size`（D15） |
 | `replicate_chunk` | `chunk_id, target={dn_id,host,port}` | 读取本地 chunk（校验和），推送到目标 DN 供修复补齐（D12） |
 
 `put_chunk` 的回复在 chunk 元数据（`chunk_id/size/checksum/created`）之外增加：
@@ -353,7 +357,11 @@ DN1 restart:
   后续按新副本顺序访问，副本表与 inode 元数据保持一致；
 - 故障测试 T1–T5 位于 `tests/test_t1_*.py` … `tests/test_t5_*.py`，共享
   `tests/fault_harness.py`（心跳 0.15s、miss_limit=3），`scripts/kill_dn.ps1`
-  对运行中集群注入 DN 进程故障。
+  对运行中集群注入 DN 进程故障；
+- D15 起，`report_chunks` 中 `missing` / `checksum_mismatches` 会调用
+  `RepairManager.mark_bad_replica` 把坏副本移入 `pending_replicas` 再执行
+  `reconcile()`；DN 上报时通过 `verify_chunk` 发送实际 checksum，故重启前被
+  篡改（甚至同长度）的副本也会被识别并覆盖重建。
 
 ### 6.8 操作日志格式（D6/D11）
 
@@ -391,15 +399,48 @@ DN1 restart:
   命中率与 memory/disk 命中/写入次数；`rm(inode,kind,chunks,chunk_copies,
   notified,invalidation_failed)`；
 - D14 专项测试 `tests/test_d14_operation_logs.py` 对每个基本操作的 detail
-  字段与取值逐一断言；第二周收尾以全量 101 项测试全绿为验收凭证。
+  字段与取值逐一断言；第二周收尾以全量测试全绿为验收凭证。
+
+### 6.10 D15 恢复闭环与 D16 测试矩阵
+
+- 完整性校验：`DNStore.verify_chunk(chunk_id)` 重算 .dat 的 SHA-256 与 sidecar
+  `size/checksum` 对比，返回 `reason ∈ {missing, size_mismatch,
+  checksum_mismatch}`；DN RPC `verify_chunk` 暴露该能力；
+- 坏副本发现与修复路径：
+  1. **读路径**：`DFSClient._fetch_chunk` 捕获 `ChecksumMismatchError` 或 reply
+     校验和不符 → MDS `report_bad_replica(chunk_id, dn_id, reason)` →
+     `mark_bad_replica`（`MetadataStore.mark_chunk_pending` 把该 DN 从
+     `replicas` 移至 `pending_replicas` 并写 WAL）→ `reconcile()` 让健康源 DN
+     经 `replicate_chunk` 覆盖坏副本 → `update_chunk_replicas` 恢复 healthy；
+  2. **DN 重启上报**：心跳线程上报前对本地每个 chunk 执行 `verify_chunk` 并发送
+     实际 checksum；MDS `report_chunks` 对比副本表得到 `missing/extra/
+     checksum_mismatches`，对坏项 `mark_bad_replica` 后对账修复；
+  3. **主动巡检**：`RepairManager.scrub()` 遍历副本表存活副本调用 `verify_chunk`，
+     收集 `detected` 后标记并 `reconcile()`；`repair_now` / `scrub_chunks` RPC
+     触发（`repair_now(scrub=False)` 仅重试 pending）；
+- 修复证据：`RepairManager` 在内存保留有界 `history`（上限 500），记录
+  `detected_bad_replica`（chunk_id/dn_id/reason/source/expected/actual/剩余副本）、
+  `repaired`（chunk_id/source/target/checksum/reason）、`repair_failed`；
+  MDS 日志 `mds.repair` 同步输出 WARNING/INFO 行，RPC `repair_history` 可查；
+- MDS 重启租约恢复：`LeaseManager(state_path=data/mds/leases.json)` 在
+  acquire/renew/release/过期清扫时原子写 `{version,saved_at,leases[]}`
+  （临时文件 + fsync + `os.replace`）；启动加载时用墙钟 `expires_at` 计算剩余
+  TTL 并换算回单调 deadline，丢弃已过期项；`pending_replicas` 与副本表随 inode
+  chunks 持久化，MDS 崩溃重启后由快照 + WAL 回放恢复；
+- RPC 服务端停止时关闭所有已接受连接（`RPCServer._close_connections`），避免
+  测试/重启场景旧连接幽灵服务；`serve_forever` 维持监听关闭与钩子执行；
+- D16：`scripts/run_matrix_t1_t9.ps1` 固定 `RPC_FAULT_SEED=42`、
+  `PYTHONHASHSEED=42` 依次运行 T1–T9 目标；`docs/test_report.md` 记录矩阵、
+  105 项分类统计、复现命令、日志摘录与截图清单。
 
 ## 7. 故障注入与测试现状
 
-`FaultConfig` 已就绪（D13 的 T1–T9 将复用）。当前 **101 项测试**全部通过：
+`FaultConfig` 已就绪（D13 的 T1–T9 将复用）。当前 **105 项测试**全部通过：
 RPC 17、元数据 23、MDS 端到端 5、chunk 存储 15、DN 端到端 3、客户端端到端 9、
-复制管道与副本表 9、租约 6、客户端缓存 8、故障容错 T1–T5 5、D14 日志字段 1
-（并发读、并发写串行化、kill DN1 心跳判死与读切换、降级写→重启上报→补齐副本、
-客户端重启缓存复用与版本校验；T6 写时失效与 T7 租约过期已在前两组覆盖）。
+复制管道与副本表 9、租约 6、客户端缓存 8、故障容错 T1–T5 5、D14 日志字段 1、
+D15 恢复闭环 4（读路径坏副本自愈、scrub 修复 missing/checksum_mismatch、DN 重启
+上报校验和修复、MDS 崩溃重启租约与待修复副本表恢复）；全量矩阵 T1–T9 可用
+`scripts/run_matrix_t1_t9.ps1` 一键运行，详见 `docs/test_report.md`。
 
 ## 8. 权衡与局限性
 
@@ -409,10 +450,14 @@ RPC 17、元数据 23、MDS 端到端 5、chunk 存储 15、DN 端到端 3、客
 - 降级写只在次副本失败且主副本可达时触发；主副本不可达时写请求失败回滚；
   降级 chunk 处于 `degraded` 直到目标 DN 恢复并上报触发 reconcile；若 DN 永不
   恢复则长期处于降级状态（题目允许风险表已声明）；
-- `report_chunks` 的 `checksum_mismatches` 目前只记录结果/日志，校验和损坏副本的
-  自动重建（T9）留待 D15；修复复制使用幂等覆盖，不额外比较目标已有残留；
+- 坏副本修复由读路径坏副本上报、DN 重启 `report_chunks` 或手动
+  `repair_now`/`scrub_chunks` 触发，尚无周期性后台全量巡检；若某 chunk 的全部
+  副本同时丢失/损坏则无健康源可重建，保留 degraded/pending 等待人工恢复；修复
+  复制使用幂等覆盖，不额外比较目标已有残留；
 - 心跳检测以时间阈值（interval × miss_limit）判定连续丢失，网络抖动超过阈值
   会进入 dead（恢复心跳后立即转回 alive 并触发重新上报）；
+- MDS 重启后租约由 `leases.json` 恢复（原子替换，不做多副本/校验和）；客户端
+  失效注册表仍为内存态，需客户端重新注册，缓存一致性由版本校验与 TTL 兜底；
 - 删除路径 `rm/delete` 暂不参与租约冲突（并发写+删除的竞争留待后续完善）；
 - 转发失败时主副本回滚本地副本；若下游已写入但 ack 丢失，依赖客户端清理
   尽力删除，客户端也失败时可能残留未被元数据引用的孤儿 chunk；

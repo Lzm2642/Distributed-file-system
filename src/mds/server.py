@@ -63,9 +63,13 @@ def build_server(
 ) -> RPCServer:
     if store is None:
         store = MetadataStore(data_dir or MDS_DATA_DIR)
+    data_root = getattr(store, "data_dir", None)
     leases = lease_manager or LeaseManager(
         LEASE_TTL_SECONDS if lease_ttl is None else lease_ttl,
         logger=logging.getLogger("mds.leases"),
+        state_path=(
+            os.path.join(data_root, "leases.json") if data_root else None
+        ),
     )
     registry = client_registry or ClientRegistry(logger=logging.getLogger("mds.clients"))
     monitor = dn_monitor or DNMonitor(
@@ -385,6 +389,22 @@ def build_server(
             dn_id, len(reported_map), len(expected_ids), len(missing),
             len(extra), len(mismatches),
         )
+        for chunk_id in missing:
+            repairer.mark_bad_replica(
+                chunk_id,
+                dn_id,
+                "missing",
+                source="report_chunks",
+            )
+        for item in mismatches:
+            repairer.mark_bad_replica(
+                item["chunk_id"],
+                dn_id,
+                "checksum_mismatch",
+                expected=item["expected"],
+                actual=item["reported"],
+                source="report_chunks",
+            )
         repairs = repairer.reconcile()
         return {
             "dn_id": dn_id,
@@ -412,8 +432,41 @@ def build_server(
         return repairer.pending()
 
     @server.method
-    def repair_now():
+    def repair_now(scrub=True):
+        if scrub:
+            return repairer.scrub()
         return repairer.reconcile()
+
+    @server.method
+    def scrub_chunks():
+        return repairer.scrub()
+
+    @server.method
+    def repair_history(limit=100):
+        return repairer.history(limit)
+
+    @server.method
+    def report_bad_replica(chunk_id, dn_id, reason=""):
+        mark_info = repairer.mark_bad_replica(
+            chunk_id,
+            dn_id,
+            reason or "detected_bad_replica",
+            source="read_path",
+        )
+        repairs = repairer.reconcile()
+        server.logger.warning(
+            "report_bad_replica chunk=%s dn=%s reason=%s marked=%s "
+            "repaired=%s pending=%s",
+            chunk_id, dn_id, reason, mark_info.get("marked"),
+            len(repairs.get("repaired") or []), repairs.get("pending_count"),
+        )
+        return {
+            "chunk_id": chunk_id,
+            "dn_id": dn_id,
+            "reason": reason,
+            "marked": bool(mark_info.get("marked")),
+            "repairs": repairs,
+        }
 
     return server
 

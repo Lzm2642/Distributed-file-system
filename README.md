@@ -1,10 +1,10 @@
 # 分布式文件系统（课程设计第六题）
 
-Python 3.10+ 实现，自研轻量 RPC。当前进度：**第一周 D1–D7、第二周 D8–D14 已收尾完成**
-（骨架 + RPC、元数据持久化、chunk 存储、客户端七个基本操作、单副本端到端联调、设计文档、
-双副本写复制管道与 MDS 副本表、读写租约管理器、客户端内存/磁盘缓存与写时失效、
-DN 心跳故障检测、降级写与待修复登记、T1–T5 故障测试与 kill_dn 脚本、
-D14 缺陷修复与操作日志字段补齐）。
+Python 3.10+ 实现，自研轻量 RPC。当前进度：**三周计划 D1–D16 全部完成**
+（第一周骨架 + RPC、元数据持久化、chunk 存储、客户端七个基本操作、设计文档；
+第二周双副本写复制管道与 MDS 副本表、读写租约、客户端缓存与写时失效、
+DN 心跳故障检测、降级写与待修复登记、T1–T5 与 kill_dn 脚本、D14 日志收尾；
+第三周恢复闭环 D15 与全量矩阵/测试报告 D16）。
 
 ## 已完成
 
@@ -183,8 +183,41 @@ D14 缺陷修复与操作日志字段补齐）。
 - D8–D14 第二周收尾清单：五进程可启动、双副本管道/副本表、租约与缓存一致性、
   心跳判死与降级修复、T1–T5 一键脚本、日志字段与文档全部对齐。
 
-未实现（按计划在第三周落地）：D15 坏副本（校验和损坏）自动重建与 MDS 重启后
-租约/副本表状态恢复闭环、D16 全量 T1–T9 矩阵与截图归档、加分项（D19）。
+### D15：恢复闭环与 MDS 重启状态恢复
+
+- DN 完整性校验：`DNStore.verify_chunk(chunk_id)` 重算磁盘文件 SHA-256 并与
+  sidecar 对比，返回 `{present, ok, reason(missing|size_mismatch|checksum_mismatch),
+  expected, actual, size}`；DN RPC 新增 `verify_chunk`；DN 重启上报 chunk 清单时
+  逐块校验并上报实际 checksum；
+- MDS 对账：`report_chunks` 对比期望副本表，对 `missing` / `checksum_mismatch`
+  副本调用 `RepairManager.mark_bad_replica` 移入 `pending_replicas`，随后
+  `reconcile()` 从存活健康副本经 `replicate_chunk` 覆盖重建；
+- 读路径自愈：客户端 `_fetch_chunk` 遇到 `ChecksumMismatchError` 或副本 reply
+  校验和不符时调用新 RPC `report_bad_replica(chunk_id, dn_id, reason)`，MDS 标记
+  坏副本并立即修复，读请求同时继续回退到健康副本；
+- 主动巡检：`repair_now` / `scrub_chunks` 调 `RepairManager.scrub()` 对副本表
+  全部存活副本执行 `verify_chunk`，发现缺失/损坏即登记并重建（`repair_now(scrub=False)`
+  只重试 pending 修复）；MDS 记录 `repair_history(limit)` 结构化事件
+  （`detected_bad_replica` / `repaired` / `repair_failed`）作为“坏副本被修复”证据；
+- MDS 重启租约恢复：`LeaseManager` 将活跃租约原子持久化到
+  `data/mds/leases.json`（acquire/renew/release/清理时更新，wall deadline 重启后
+  换算单调 deadline 并丢弃已过期租约）；MDS 重启后未过期租约的 lease_id/owner/
+  mode/inode/deadline 恢复，冲突仍返回 `LEASE_BUSY`、可续约/释放；副本表与
+  `pending_repairs` 由 inode WAL/快照恢复；同时修复 `RPCServer.stop()` 未关闭
+  已建立连接导致的“旧服务幽灵连接”问题。
+
+### D16：全量测试矩阵 T1–T9、固定种子与测试报告
+
+- 新增 `scripts/run_matrix_t1_t9.ps1`：固定 `RPC_FAULT_SEED=42`、
+  `PYTHONHASHSEED=42`，一键运行 T1–T9 全部矩阵目标（含 T6 缓存写时失效、
+  T7 租约超时释放、T8 MDS 崩溃恢复/租约恢复、T9 坏副本读路径/scrub/DN 重启
+  上报修复）；
+- 新增 `docs/test_report.md`：环境、总体结果、T1–T9 矩阵表、105 项测试分类统计、
+  复现命令、心跳/修复/操作日志摘录与报告截图清单；
+- 全量 105 项测试通过；D15 恢复专项测试位于 `tests/test_d15_recovery.py`（4 项），
+  修复了 DN 重启上报后测试等待竞态与 RPC 服务端关闭连接问题；
+- 可选后续：D19 加分项（LRU/LFU、分块并行读写、权限、动态迁移等），不属于
+  D1–D16 必做范围。
 
 ## 目录结构
 
@@ -209,7 +242,7 @@ Distributed-file-system/
 │       ├── fs.py        # DFSClient 客户端库（7 个操作 + 租约 + 缓存 + 降级写 + 操作日志）
 │       ├── cache.py     # 内存 + 磁盘 v<ver> 缓存、TTL、失效与命中率统计
 │       └── cli.py       # 命令行入口（文件操作 + serve + ping）
-├── tests/               # 101 项自动化测试
+├── tests/               # 105 项自动化测试
 │   ├── test_rpc.py              (17)
 │   ├── test_metadata.py         (23)
 │   ├── test_mds_rpc.py          (5)
@@ -225,9 +258,11 @@ Distributed-file-system/
 │   ├── test_t3_dn_failover_read.py      (1)
 │   ├── test_t4_dn_restart_repair.py     (1)
 │   ├── test_t5_client_restart_cache.py  (1)
-│   └── test_d14_operation_logs.py       (1)
-├── scripts/             # start_all / stop_all / run_tests / demo_d5_d6 / kill_dn / run_t1_t5
-├── docs/design.md       # 设计文档（D7 定稿）
+│   ├── test_d14_operation_logs.py       (1)
+│   └── test_d15_recovery.py             (4)
+├── scripts/             # start_all / stop_all / run_tests / demo_d5_d6 / kill_dn / run_t1_t5 / run_matrix_t1_t9
+├── docs/design.md       # 设计文档（D1-D16 定稿）
+├── docs/test_report.md  # D16 测试矩阵报告与日志摘录
 └── README.md
 ```
 
@@ -336,7 +371,7 @@ powershell -ExecutionPolicy Bypass -File scripts\run_tests.ps1
 python -m unittest discover -s tests -t . -v
 ```
 
-当前共 **101 项测试**，覆盖：
+当前共 **105 项测试**，覆盖：
 
 - RPC（17）：正常调用、持久连接、大包、远端异常、超时重连、并发、故障延迟/丢包；
 - 元数据（23）：命名空间操作、路径规则、错误场景、WAL 回放、快照往返、
@@ -363,7 +398,10 @@ python -m unittest discover -s tests -t . -v
   故障切换、DN1 降级写登记待修复后重启上报并自动补齐副本、客户端重启磁盘缓存
   复用与版本校验失效；
 - D14 收尾（1）：基本操作日志字段完整性与取值核对（mkdir/touch/write/read/
-  stat/ls/rm 的 inode、租约、副本、降级、通知与缓存命中率字段）。
+  stat/ls/rm 的 inode、租约、副本、降级、通知与缓存命中率字段）；
+- D15 恢复闭环（4）：读路径发现篡改副本→MDS 上报→从健康副本重建、`repair_now`
+  巡检同时修复缺失与校验和损坏副本、DN 重启上报 checksum 不符自动重建、MDS 崩溃
+  重启后 `leases.json` 恢复租约且 `pending_repairs` 副本表条目保留并最终补齐。
 
 ## 崩溃恢复验证（手动）
 
@@ -398,11 +436,14 @@ DN 同理：`put_chunk` → 杀 DN → 重启 → `get_chunk` 成功，`chunks/`
   若主副本宕机则写请求仍失败并回滚（不自动改投其他节点）；待修复副本依赖
   DN 重启后上报 `report_chunks` 触发补齐，若 DN 永不恢复则长期处于 degraded；
 - 降级写时若下游实际已写入但 ack 丢失，reconcile 会通过幂等 `put_chunk` 覆盖
-  修复，不校验已存在的残留副本；`report_chunks` 的 checksum_mismatches 目前只
-  记录在结果/日志中，坏副本自动重建在 D15 补齐；
+  修复，不校验已存在的残留副本；
+- 坏副本修复由读路径 `report_bad_replica`、DN 重启 `report_chunks` 或手动
+  `repair_now`/`scrub_chunks` 触发，尚无周期性后台全量巡检；若某 chunk 的全部
+  副本同时丢失/损坏则无健康源可重建，保持 degraded/pending 等待人工恢复；
 - DN 心跳检测基于时间阈值（间隔 x 丢失次数），不是逐次请求计数；网络抖动超过
-  阈值会被判死（随后心跳恢复即复活并重新上报）；租约与客户端失效注册表保存在
-  MDS 内存中，MDS 重启后总清空，依赖客户端重新 `open`/注册与版本校验兜底；
+  阈值会被判死（随后心跳恢复即复活并重新上报）；MDS 重启后租约通过
+  `data/mds/leases.json` 恢复，客户端失效注册表仍为内存态需重新注册，DN 心跳
+  重新登记并上报清单；
 - 租约过期仅在读写路径的 `open` 与释放/续约时强制，`rm/delete` 暂不参与租约
   冲突；客户端自动重试 `LEASE_BUSY` 最长等待 `lease_wait_timeout`（默认 5s）；
 - 缓存 TTL 从写入缓存时起算，不做滑动续期；未实现 LRU/LFU 淘汰（D19 加分项）；
@@ -416,7 +457,19 @@ DN 同理：`put_chunk` → 杀 DN → 重启 → `get_chunk` 成功，`chunks/`
 - MDS 单点（题目允许，与 GFS 一致）；
 - 未实现 `rename`、权限控制、目录递归删除。
 
-## 下一步（第三周 D15–D16）
+## D15–D16 验证入口
 
-1. D15：恢复闭环（校验和损坏的坏副本检测与重建、MDS 重启后租约/副本表状态恢复）；
-2. D16：全量测试矩阵 T1–T9、固定随机种子、日志与截图归档。
+```powershell
+# 全量测试（105 项）
+powershell -ExecutionPolicy Bypass -File scripts\run_tests.ps1
+
+# T1-T9 全量故障/恢复矩阵（固定随机种子 42）
+powershell -ExecutionPolicy Bypass -File scripts\run_matrix_t1_t9.ps1
+
+# 手动故障注入演示
+powershell -ExecutionPolicy Bypass -File scripts\start_all.ps1
+powershell -ExecutionPolicy Bypass -File scripts\kill_dn.ps1 -Name dn1
+```
+
+测试矩阵结果、日志摘录与截图清单见 `docs/test_report.md`。D1–D16 必做任务已全部
+完成；后续可选 D19 加分项（LRU/LFU 缓存替换、分块并行读写、权限控制、动态迁移等）。

@@ -296,12 +296,39 @@ class DFSClient:
         except Exception as exc:  # noqa: BLE001 - lease will expire on its own
             self._log.debug("release_lease %s failed: %s", lease_id, exc)
 
+    def _report_bad_replica(self, chunk_id: str, dn_id: str, reason: str) -> dict | None:
+        try:
+            result = self._mds.call(
+                "report_bad_replica",
+                chunk_id=chunk_id,
+                dn_id=dn_id,
+                reason=reason,
+            )
+            self._log.warning(
+                "reported bad replica chunk=%s dn=%s to MDS: %s",
+                chunk_id, dn_id, result,
+            )
+            return result
+        except Exception as exc:  # noqa: BLE001 - read fallback still works
+            self._log.debug(
+                "report_bad_replica failed chunk=%s dn=%s: %s",
+                chunk_id, dn_id, exc,
+            )
+            return None
+
     def _fetch_chunk(self, chunk: dict) -> bytes:
         chunk_id = chunk["chunk_id"]
         problems: list[str] = []
         for dn_id in chunk.get("replicas") or []:
             try:
                 reply = self._dn(dn_id).call("get_chunk", chunk_id=chunk_id)
+            except RemoteError as exc:
+                if exc.code == "ChecksumMismatchError":
+                    self._report_bad_replica(
+                        chunk_id, dn_id, f"checksum_mismatch: {exc}"
+                    )
+                problems.append(f"{dn_id}: {exc}")
+                continue
             except Exception as exc:  # noqa: BLE001 - try the next replica
                 problems.append(f"{dn_id}: {exc}")
                 continue
@@ -315,6 +342,11 @@ class DFSClient:
                 problems.append(
                     f"{dn_id}: checksum/size mismatch "
                     f"(expected {chunk.get('checksum')}, got {checksum})"
+                )
+                self._report_bad_replica(
+                    chunk_id,
+                    dn_id,
+                    f"replica_reply_mismatch: expected {chunk.get('checksum')}, got {checksum}",
                 )
                 continue
             return payload
