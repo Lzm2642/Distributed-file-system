@@ -30,7 +30,7 @@ from src.common.config import (
 )
 from src.common.logutil import setup_logging
 from src.mds.clients import ClientRegistry
-from src.mds.leases import LeaseManager
+from src.mds.leases import LeaseManager, normalize_mode
 from src.mds.membership import DNMonitor
 from src.mds.metadata import (
     IsADirectoryError,
@@ -160,20 +160,24 @@ def build_server(
         return {"text": text, "pid": os.getpid()}
 
     @server.method
-    def stat(path):
-        return store.stat(path)
+    def stat(path, user="root", groups=None):
+        return store.stat(path, user=user, groups=groups)
 
     @server.method
-    def mkdir(path, mode=0o755):
-        return store.mkdir(path, mode)
+    def mkdir(path, mode=0o755, group=None, user="root", groups=None):
+        return store.mkdir(
+            path, mode, user=user, groups=groups, group=group
+        )
 
     @server.method
-    def create(path, mode=0o644):
-        return store.create(path, mode)
+    def create(path, mode=0o644, group=None, user="root", groups=None):
+        return store.create(
+            path, mode, user=user, groups=groups, group=group
+        )
 
     @server.method
-    def delete(path):
-        result = store.delete(path)
+    def delete(path, user="root", groups=None):
+        result = store.delete(path, user=user, groups=groups)
         if result.get("kind") == "file":
             result["invalidations"] = broadcast_invalidate(
                 file_id=int(result["id"]), path=path, version=None
@@ -181,8 +185,12 @@ def build_server(
         return result
 
     @server.method(name="list")
-    def list_dir(path="/"):
-        return store.list_dir(path)
+    def list_dir(path="/", user="root", groups=None):
+        return store.list_dir(path, user=user, groups=groups)
+
+    @server.method
+    def chmod(path, mode, user="root", groups=None):
+        return store.chmod(path, mode, user=user, groups=groups)
 
     @server.method
     def update(inode_id, fields):
@@ -201,22 +209,31 @@ def build_server(
         return store.checkpoint()
 
     @server.method
-    def open(path, mode="r", client_id="anonymous", ttl=None):
-        initial = store.stat(path)
-        if initial["kind"] != "file":
-            raise IsADirectoryError(f"not a regular file: {path}")
+    def open(
+        path,
+        mode="r",
+        client_id="anonymous",
+        ttl=None,
+        user="root",
+        groups=None,
+    ):
+        lease_mode = normalize_mode(mode)
+        initial = store.check_open(
+            path, lease_mode, user=user, groups=groups
+        )
         lease = leases.acquire(
-            int(initial["id"]), mode, owner=str(client_id), ttl=ttl
+            int(initial["id"]), lease_mode, owner=str(client_id), ttl=ttl
         )
         try:
-            info = store.stat(path)
+            info = store.stat_by_id(int(initial["id"]))
+            info["path"] = initial.get("path", path)
         except BaseException:
             leases.release(lease["lease_id"], owner=str(client_id))
             raise
         server.logger.info(
-            "open path=%s inode=%s mode=%s owner=%s lease=%s version=%s",
+            "open path=%s inode=%s mode=%s owner=%s user=%s lease=%s version=%s",
             info.get("path", path), info["id"], lease["mode"],
-            client_id, lease["lease_id"], info["version"],
+            client_id, user, lease["lease_id"], info["version"],
         )
         return {
             "path": info.get("path", path),
@@ -243,13 +260,24 @@ def build_server(
         return leases.sweep_expired()
 
     @server.method
-    def commit_write(file_id, version, chunks, lease_id=None, client_id=None):
+    def commit_write(
+        file_id,
+        version,
+        chunks,
+        lease_id=None,
+        client_id=None,
+        user="root",
+        groups=None,
+    ):
         inode_id = int(file_id)
         new_version = int(version)
         leases.require_write(lease_id, inode_id=inode_id, owner=client_id)
         info = store.stat_by_id(inode_id)
         if info["kind"] != "file":
             raise IsADirectoryError(f"not a regular file: inode {inode_id}")
+        store.check_file_access(
+            inode_id, "write", user=user, groups=groups
+        )
         expected = int(info["version"]) + 1
         if new_version != expected:
             raise VersionConflictError(

@@ -19,6 +19,7 @@ import os
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any
 
 from src.client.cache import ClientCache
@@ -34,6 +35,7 @@ from src.common.config import (
     LEASE_TTL_SECONDS,
     LOG_DIR,
     MDS_PORT,
+    PARALLEL_WORKERS,
     RPC_TIMEOUT,
 )
 from src.common.errors import (
@@ -71,6 +73,11 @@ class DFSClient:
         replicas: int = DEFAULT_REPLICATION,
         cache_dir: str | None = None,
         cache_ttl: float | None = None,
+        cache_capacity: int | None = None,
+        parallel_workers: int = PARALLEL_WORKERS,
+        user: str = "root",
+        groups: list[str] | tuple[str, ...] | str | None = None,
+        group: str | None = None,
         client_id: str | None = None,
         lease_ttl: float | None = None,
         lease_wait_timeout: float = LEASE_RETRY_TIMEOUT,
@@ -93,21 +100,46 @@ class DFSClient:
         self._mds = RPCClient(
             f"{client_name}.mds", host, self.mds_port, timeout=timeout
         )
-        self._dn_clients: dict[str, RPCClient] = {}
+        self._dn_clients: list[RPCClient] = []
+        self._dn_local = threading.local()
+        self._executor: ThreadPoolExecutor | None = None
         self._lock = threading.Lock()
         self._closed = False
+        self.io_workers = max(int(parallel_workers), 1)
+        self.user = str(user).strip() if user else "root"
+        if not self.user:
+            self.user = "root"
+        if groups is None:
+            self.groups = ["root"] if self.user == "root" else [self.user]
+        elif isinstance(groups, str):
+            self.groups = [
+                part.strip() for part in groups.split(",") if part.strip()
+            ]
+        else:
+            self.groups = [str(part) for part in groups if str(part)]
+        self.primary_group = str(group) if group else (
+            self.groups[0] if self.groups else self.user
+        )
 
         self.cache_ttl = max(
             float(CACHE_TTL_SECONDS if cache_ttl is None else cache_ttl), 0.0
         )
         cache_root = cache_dir or os.path.join(CACHE_DIR, client_name)
-        self.cache = ClientCache(cache_root, ttl=self.cache_ttl, logger=self._log)
+        self.cache = ClientCache(
+            cache_root,
+            ttl=self.cache_ttl,
+            capacity=cache_capacity,
+            logger=self._log,
+        )
         self.lease_ttl = lease_ttl
         self.lease_wait_timeout = max(float(lease_wait_timeout), 0.0)
         self.register_push = bool(register_push)
         self._register_lock = threading.Lock()
         self._registered = False
         self._invalidation_server: RPCServer | None = None
+
+    def _identity(self) -> dict:
+        return {"user": self.user, "groups": self.groups}
 
     # ------------------------------------------------------------ lifecycle
     def __enter__(self) -> "DFSClient":
@@ -121,7 +153,12 @@ class DFSClient:
             if self._closed:
                 return
             self._closed = True
-            clients = [self._mds, *self._dn_clients.values()]
+            executor = self._executor
+            self._executor = None
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
+        with self._lock:
+            clients = [self._mds, *self._dn_clients]
             self._dn_clients.clear()
             server = self._invalidation_server
             self._invalidation_server = None
@@ -146,13 +183,15 @@ class DFSClient:
         stats = self.cache.stats()
         self._log.info(
             "cache summary client=%s hits=%s misses=%s hit_rate=%.3f "
-            "invalidations=%s memory_entries=%s dir=%s",
+            "invalidations=%s lru_evictions=%s memory_entries=%s/%s dir=%s",
             self.client_id,
             stats["hits"],
             stats["misses"],
             stats["hit_rate"],
             stats["invalidations"],
+            stats["lru_evictions"],
             stats["memory_entries"],
+            stats["capacity"],
             stats["cache_dir"],
         )
 
@@ -161,20 +200,58 @@ class DFSClient:
 
     # -------------------------------------------------------------- helpers
     def _dn(self, dn_id: str) -> RPCClient:
+        if dn_id not in self.dn_ports:
+            raise ClientError(f"unknown data node: {dn_id}", code="UNKNOWN_DN")
+        local = getattr(self._dn_local, "clients", None)
+        if local is None:
+            local = {}
+            self._dn_local.clients = local
+        client = local.get(dn_id)
+        if client is not None:
+            return client
         with self._lock:
-            client = self._dn_clients.get(dn_id)
-            if client is not None:
-                return client
-            if dn_id not in self.dn_ports:
-                raise ClientError(f"unknown data node: {dn_id}", code="UNKNOWN_DN")
+            if self._closed:
+                raise ClientError("client is closed", code="CLIENT_CLOSED")
             client = RPCClient(
                 f"{self.client_name}.{dn_id}",
                 self.host,
                 self.dn_ports[dn_id],
                 timeout=self.timeout,
             )
-            self._dn_clients[dn_id] = client
+            local[dn_id] = client
+            self._dn_clients.append(client)
             return client
+
+    def _get_executor(self) -> ThreadPoolExecutor:
+        with self._lock:
+            if self._closed:
+                raise ClientError("client is closed", code="CLIENT_CLOSED")
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(
+                    max_workers=self.io_workers,
+                    thread_name_prefix=f"{self.client_name}-io",
+                )
+            return self._executor
+
+    def _run_parallel(self, func, items: list):
+        if not items:
+            return []
+        if self.io_workers <= 1 or len(items) <= 1:
+            return [func(item) for item in items]
+        executor = self._get_executor()
+        futures = [executor.submit(func, item) for item in items]
+        try:
+            return [future.result() for future in futures]
+        except BaseException:
+            for future in futures:
+                future.cancel()
+            for future in futures:
+                if not future.done():
+                    try:
+                        future.result()
+                    except BaseException:
+                        pass
+            raise
 
     def _place_chunk(self, inode_id: int, index: int) -> list[str]:
         """Deterministic replica placement.
@@ -255,6 +332,8 @@ class DFSClient:
                 mode=mode,
                 client_id=self.client_id,
                 ttl=self.lease_ttl,
+                user=self.user,
+                groups=self.groups,
             )
         except RemoteError as exc:
             if exc.code == "IsADirectoryError":
@@ -369,13 +448,21 @@ class DFSClient:
     # ---------------------------------------------------------- namespace
     def mkdir(self, path: str, mode: int = 0o755) -> dict:
         try:
-            result = self._mds.call("mkdir", path=path, mode=mode)
+            result = self._mds.call(
+                "mkdir",
+                path=path,
+                mode=mode,
+                group=self.primary_group,
+                user=self.user,
+                groups=self.groups,
+            )
         except Exception as exc:
             self._record("mkdir", path, None, self._error_result(exc))
             raise
         self._record(
             "mkdir", path, None, "OK",
             inode=result["id"], mode=result.get("mode"),
+            owner=result.get("owner"), group=result.get("group"),
         )
         return result
 
@@ -384,7 +471,9 @@ class DFSClient:
         created = False
         try:
             try:
-                existing = self._mds.call("stat", path=path)
+                existing = self._mds.call(
+                    "stat", path=path, user=self.user, groups=self.groups
+                )
             except RemoteError as exc:
                 if exc.code != "NotFoundError":
                     raise
@@ -394,7 +483,14 @@ class DFSClient:
                     raise ClientError(f"not a regular file: {path}", code="IS_A_DIRECTORY")
                 result = existing
             else:
-                result = self._mds.call("create", path=path, mode=mode)
+                result = self._mds.call(
+                    "create",
+                    path=path,
+                    mode=mode,
+                    group=self.primary_group,
+                    user=self.user,
+                    groups=self.groups,
+                )
                 created = True
         except Exception as exc:
             self._record("touch", path, None, self._error_result(exc))
@@ -402,12 +498,33 @@ class DFSClient:
         self._record(
             "touch", path, result["version"], "OK",
             inode=result["id"], size=result["size"], created=created,
+            owner=result.get("owner"), group=result.get("group"),
+        )
+        return result
+
+    def chmod(self, path: str, mode: int) -> dict:
+        try:
+            result = self._mds.call(
+                "chmod",
+                path=path,
+                mode=int(mode),
+                user=self.user,
+                groups=self.groups,
+            )
+        except Exception as exc:
+            self._record("chmod", path, None, self._error_result(exc))
+            raise
+        self._record(
+            "chmod", path, result["version"], "OK",
+            inode=result["id"], mode=result.get("mode"),
         )
         return result
 
     def ls(self, path: str = "/") -> dict:
         try:
-            result = self._mds.call("list", path=path)
+            result = self._mds.call(
+                "list", path=path, user=self.user, groups=self.groups
+            )
         except Exception as exc:
             self._record("ls", path, None, self._error_result(exc))
             raise
@@ -416,13 +533,17 @@ class DFSClient:
 
     def stat(self, path: str) -> dict:
         try:
-            result = self._mds.call("stat", path=path)
+            result = self._mds.call(
+                "stat", path=path, user=self.user, groups=self.groups
+            )
         except Exception as exc:
             self._record("stat", path, None, self._error_result(exc))
             raise
         self._record(
             "stat", path, result["version"], "OK",
             inode=result["id"], kind=result["kind"], size=result["size"],
+            owner=result.get("owner"), group=result.get("group"),
+            mode=result.get("mode"),
         )
         return result
 
@@ -431,11 +552,15 @@ class DFSClient:
         removed_chunks: list[dict] = []
         try:
             try:
-                target = self._mds.call("stat", path=path)
+                target = self._mds.call(
+                    "stat", path=path, user=self.user, groups=self.groups
+                )
             except RemoteError as exc:
                 if exc.code != "NotFoundError":
                     raise
-            result = self._mds.call("delete", path=path)
+            result = self._mds.call(
+                "delete", path=path, user=self.user, groups=self.groups
+            )
             if target is not None and target["kind"] == "file":
                 removed_chunks = target.get("chunks") or []
         except Exception as exc:
@@ -473,12 +598,21 @@ class DFSClient:
         try:
             self._ensure_registered()
             try:
-                existing = self._mds.call("stat", path=path)
+                existing = self._mds.call(
+                    "stat", path=path, user=self.user, groups=self.groups
+                )
             except RemoteError as exc:
                 if exc.code != "NotFoundError":
                     raise
                 try:
-                    self._mds.call("create", path=path)
+                    self._mds.call(
+                        "create",
+                        path=path,
+                        mode=0o644,
+                        group=self.primary_group,
+                        user=self.user,
+                        groups=self.groups,
+                    )
                 except RemoteError as create_exc:
                     if create_exc.code != "AlreadyExistsError":
                         raise
@@ -501,22 +635,35 @@ class DFSClient:
                 if data
                 else []
             )
-            new_chunks: list[dict] = []
-            degraded_chunks = 0
+            specs: list[dict] = []
             for index, piece in enumerate(pieces):
                 checksum = hashlib.sha256(piece).hexdigest()
                 chunk_id = f"c{inode_id}-v{new_version}-i{index}"
                 replicas = self._place_chunk(inode_id, index)
                 payload = base64.b64encode(piece).decode("ascii")
                 uploaded.append({"chunk_id": chunk_id, "replicas": replicas})
-                primary = replicas[0]
+                specs.append(
+                    {
+                        "index": index,
+                        "piece": piece,
+                        "checksum": checksum,
+                        "chunk_id": chunk_id,
+                        "replicas": replicas,
+                        "payload": payload,
+                    }
+                )
+
+            def upload_one(spec: dict) -> dict:
+                primary = spec["replicas"][0]
+                chunk_id = spec["chunk_id"]
+                replicas = spec["replicas"]
                 degraded_chunk = False
                 try:
                     reply = self._dn(primary).call(
                         "put_chunk",
                         chunk_id=chunk_id,
-                        data=payload,
-                        checksum=checksum,
+                        data=spec["payload"],
+                        checksum=spec["checksum"],
                         pipeline=self._pipeline_hops(replicas),
                     )
                 except RemoteError as exc:
@@ -531,8 +678,8 @@ class DFSClient:
                     reply = self._dn(primary).call(
                         "put_chunk",
                         chunk_id=chunk_id,
-                        data=payload,
-                        checksum=checksum,
+                        data=spec["payload"],
+                        checksum=spec["checksum"],
                         pipeline=[],
                     )
                 acked = list((reply or {}).get("replicas") or [])
@@ -547,30 +694,67 @@ class DFSClient:
                     dn_id for dn_id in replicas if dn_id not in acked
                 ]
                 chunk_meta = {
-                    "index": index,
+                    "index": spec["index"],
                     "chunk_id": chunk_id,
-                    "size": len(piece),
-                    "checksum": checksum,
+                    "size": len(spec["piece"]),
+                    "checksum": spec["checksum"],
                     "replicas": acked,
                 }
                 if pending_targets:
                     chunk_meta["pending_replicas"] = pending_targets
-                    degraded_chunks += 1
-                new_chunks.append(chunk_meta)
-                if time.monotonic() - last_renew >= lease_ttl / 2.0:
+                return chunk_meta
+
+            def maybe_renew() -> None:
+                nonlocal lease, last_renew
+                if (
+                    lease is not None
+                    and time.monotonic() - last_renew >= lease_ttl / 2.0
+                ):
                     lease = self._mds.call(
                         "renew_lease",
                         lease_id=lease["lease_id"],
                         client_id=self.client_id,
                     )
                     last_renew = time.monotonic()
-            if lease is not None and time.monotonic() - last_renew >= lease_ttl / 2.0:
-                lease = self._mds.call(
-                    "renew_lease",
-                    lease_id=lease["lease_id"],
-                    client_id=self.client_id,
-                )
-                last_renew = time.monotonic()
+
+            if self.io_workers <= 1 or len(specs) <= 1:
+                new_chunks = []
+                for spec in specs:
+                    new_chunks.append(upload_one(spec))
+                    maybe_renew()
+            else:
+                executor = self._get_executor()
+                futures = {
+                    executor.submit(upload_one, spec): index
+                    for index, spec in enumerate(specs)
+                }
+                results: list[dict | None] = [None] * len(specs)
+                pending_futures = set(futures)
+                try:
+                    while pending_futures:
+                        done, pending_futures = wait(
+                            pending_futures,
+                            timeout=max(0.05, min(lease_ttl / 4.0, 0.5)),
+                        )
+                        for future in done:
+                            results[futures[future]] = future.result()
+                        if pending_futures:
+                            maybe_renew()
+                except BaseException:
+                    for future in futures:
+                        future.cancel()
+                    for future in futures:
+                        if not future.done():
+                            try:
+                                future.result()
+                            except BaseException:
+                                pass
+                    raise
+                new_chunks = [item for item in results if item is not None]
+            maybe_renew()
+            degraded_chunks = sum(
+                1 for chunk in new_chunks if chunk.get("pending_replicas")
+            )
 
             commit_attempted = True
             result = self._mds.call(
@@ -580,6 +764,8 @@ class DFSClient:
                 chunks=new_chunks,
                 lease_id=lease["lease_id"],
                 client_id=self.client_id,
+                user=self.user,
+                groups=self.groups,
             )
             lease = None
         except Exception as exc:
@@ -613,7 +799,9 @@ class DFSClient:
             "write", path, new_version, "OK",
             inode=inode_id,
             lease_id=lease_id_used,
+            user=self.user,
             bytes=len(data), chunks=len(new_chunks), replicas=self.replicas,
+            parallel_workers=self.io_workers,
             notified=notified, invalidation_failed=invalidation_failed,
             degraded=degraded_chunks > 0, pending_repairs=degraded_chunks,
         )
@@ -647,7 +835,7 @@ class DFSClient:
                 chunks = sorted(
                     info.get("chunks") or [], key=lambda item: int(item["index"])
                 )
-                parts = [self._fetch_chunk(chunk) for chunk in chunks]
+                parts = self._run_parallel(self._fetch_chunk, chunks)
                 data = b"".join(parts)
                 if len(data) != int(info["size"]):
                     raise ClientError(
@@ -671,8 +859,10 @@ class DFSClient:
         self._record(
             "read", path, info["version"], "OK",
             inode=info["id"],
+            user=self.user,
             bytes=len(data),
             chunks=chunks_count,
+            parallel_workers=self.io_workers,
             cache=cache_state,
             cache_source=cache_source,
             cache_reason=reason,
@@ -682,5 +872,6 @@ class DFSClient:
             cache_memory_hits=stats["memory_hits"],
             cache_disk_hits=stats["disk_hits"],
             cache_stores=stats["stores"],
+            cache_lru_evictions=stats["lru_evictions"],
         )
         return data

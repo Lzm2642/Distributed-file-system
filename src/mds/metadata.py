@@ -65,6 +65,10 @@ class VersionConflictError(MetadataError):
     code = "VERSION_CONFLICT"
 
 
+class PermissionDeniedError(MetadataError):
+    code = "PERMISSION_DENIED"
+
+
 @dataclass
 class Inode:
     id: int
@@ -72,6 +76,8 @@ class Inode:
     parent_id: int
     kind: str  # "dir" | "file"
     mode: int
+    owner: str = "root"
+    group: str = "root"
     size: int = 0
     version: int = 0
     mtime: float = field(default_factory=time.time)
@@ -85,6 +91,8 @@ class Inode:
             "parent_id": self.parent_id,
             "kind": self.kind,
             "mode": self.mode,
+            "owner": self.owner,
+            "group": self.group,
             "size": self.size,
             "version": self.version,
             "mtime": self.mtime,
@@ -104,6 +112,8 @@ class Inode:
                 parent_id=int(data.get("parent_id", 0)),
                 kind=kind,
                 mode=int(data.get("mode", 0o755 if kind == "dir" else 0o644)),
+                owner=str(data.get("owner", "root")),
+                group=str(data.get("group", "root")),
                 size=int(data.get("size", 0)),
                 version=int(data.get("version", 0)),
                 mtime=float(data.get("mtime", 0.0)),
@@ -184,7 +194,7 @@ class MetadataStore:
         now = time.time()
         root = Inode(
             id=ROOT_ID, name="", parent_id=0, kind="dir", mode=0o755,
-            mtime=now, ctime=now,
+            owner="root", group="root", mtime=now, ctime=now,
         )
         self._inodes = {ROOT_ID: root}
         self._children = {ROOT_ID: {}}
@@ -278,11 +288,113 @@ class MetadataStore:
             raise NotADirectoryError(f"not a directory: {head or '/'}")
         return parent, name
 
-    def stat(self, path: str) -> dict:
+    @staticmethod
+    def _normalize_identity(
+        user: str = "root", groups: list[str] | tuple[str, ...] | str | None = None
+    ) -> tuple[str, list[str]]:
+        identity = str(user).strip() if user is not None else "root"
+        if not identity:
+            identity = "root"
+        if groups is None:
+            group_list = ["root"] if identity == "root" else [identity]
+        elif isinstance(groups, str):
+            group_list = [part.strip() for part in groups.split(",") if part.strip()]
+        else:
+            group_list = [str(part) for part in groups if str(part)]
+        if identity not in group_list and identity == "root":
+            group_list.append("root")
+        return identity, group_list
+
+    @staticmethod
+    def _allows(inode: Inode, action: str, user: str, groups: list[str]) -> bool:
+        if user == "root":
+            return True
+        if user == inode.owner:
+            shift = 6
+        elif inode.group in groups:
+            shift = 3
+        else:
+            shift = 0
+        need = {"read": 4, "write": 2, "execute": 1}[action]
+        return ((int(inode.mode) >> shift) & 0o7 & need) == need
+
+    def _require_ancestors_execute(
+        self, inode: Inode, user: str, groups: list[str]
+    ) -> None:
+        parent_id = inode.parent_id
+        while parent_id:
+            parent = self._inodes.get(parent_id)
+            if parent is None:
+                break
+            if not self._allows(parent, "execute", user, groups):
+                raise PermissionDeniedError(
+                    f"permission denied for {user!r}: execute required on "
+                    f"directory {parent.name or '/'!r}"
+                )
+            parent_id = parent.parent_id
+
+    def _require_access(
+        self, inode: Inode, action: str, user: str, groups: list[str]
+    ) -> None:
+        self._require_ancestors_execute(inode, user, groups)
+        if not self._allows(inode, action, user, groups):
+            raise PermissionDeniedError(
+                f"permission denied for {user!r}: {action} required on "
+                f"{inode.name or '/'!r} (mode={oct(int(inode.mode))})"
+            )
+
+    def _require_dir_mutation(
+        self, parent: Inode, user: str, groups: list[str]
+    ) -> None:
+        self._require_ancestors_execute(parent, user, groups)
+        if not self._allows(parent, "write", user, groups) or not self._allows(
+            parent, "execute", user, groups
+        ):
+            raise PermissionDeniedError(
+                f"permission denied for {user!r}: write+execute required on "
+                f"directory {parent.name or '/'!r} "
+                f"(mode={oct(int(parent.mode))})"
+            )
+
+    def stat(self, path: str, user: str = "root", groups=None) -> dict:
+        identity, group_list = self._normalize_identity(user, groups)
         with self._lock:
             norm = self.normalize_path(path)
             inode = self._lookup(norm)
+            self._require_access(inode, "read", identity, group_list)
             return self._public(inode, path=norm)
+
+    def check_open(
+        self, path: str, mode: str, user: str = "root", groups=None
+    ) -> dict:
+        identity, group_list = self._normalize_identity(user, groups)
+        with self._lock:
+            norm = self.normalize_path(path)
+            inode = self._lookup(norm)
+            if inode.kind != "file":
+                raise IsADirectoryError(f"not a regular file: {norm}")
+            action = "write" if str(mode).lower() in ("w", "write") else "read"
+            self._require_access(inode, action, identity, group_list)
+            return self._public(inode, path=norm)
+
+    def check_file_access(
+        self,
+        inode_id: int,
+        action: str,
+        user: str = "root",
+        groups=None,
+    ) -> dict:
+        identity, group_list = self._normalize_identity(user, groups)
+        with self._lock:
+            inode = self._inodes.get(int(inode_id))
+            if inode is None:
+                raise NotFoundError(f"no such inode: {inode_id}")
+            if not self._allows(inode, action, identity, group_list):
+                raise PermissionDeniedError(
+                    f"permission denied for {identity!r}: {action} required on "
+                    f"{inode.name or '/'!r} (mode={oct(int(inode.mode))})"
+                )
+            return self._public(inode)
 
     def stat_by_id(self, inode_id: int) -> dict:
         with self._lock:
@@ -295,12 +407,21 @@ class MetadataStore:
                 raise NotFoundError(f"no such inode: {inode_id}")
             return self._public(inode)
 
-    def list_dir(self, path: str) -> dict:
+    def list_dir(self, path: str, user: str = "root", groups=None) -> dict:
+        identity, group_list = self._normalize_identity(user, groups)
         with self._lock:
             norm = self.normalize_path(path)
             inode = self._lookup(norm)
             if inode.kind != "dir":
                 raise NotADirectoryError(f"not a directory: {norm}")
+            self._require_ancestors_execute(inode, identity, group_list)
+            if not self._allows(inode, "read", identity, group_list) or not self._allows(
+                inode, "execute", identity, group_list
+            ):
+                raise PermissionDeniedError(
+                    f"permission denied for {identity!r}: read+execute required "
+                    f"on directory {norm!r} (mode={oct(int(inode.mode))})"
+                )
             prefix = "" if norm == "/" else norm
             entries = []
             for name, child_id in sorted(self._children.get(inode.id, {}).items()):
@@ -468,19 +589,84 @@ class MetadataStore:
             return len(self._inodes)
 
     # ------------------------------------------------------------ mutations
-    def mkdir(self, path: str, mode: int = 0o755) -> dict:
-        return self._create_node(path, "dir", mode)
+    def mkdir(
+        self,
+        path: str,
+        mode: int = 0o755,
+        *,
+        user: str = "root",
+        groups=None,
+        group: str | None = None,
+    ) -> dict:
+        return self._create_node(
+            path, "dir", mode, user=user, groups=groups, group=group
+        )
 
-    def create(self, path: str, mode: int = 0o644) -> dict:
-        return self._create_node(path, "file", mode)
+    def create(
+        self,
+        path: str,
+        mode: int = 0o644,
+        *,
+        user: str = "root",
+        groups=None,
+        group: str | None = None,
+    ) -> dict:
+        return self._create_node(
+            path, "file", mode, user=user, groups=groups, group=group
+        )
 
-    def _create_node(self, path: str, kind: str, mode: int) -> dict:
+    def chmod(self, path: str, mode: int, user: str = "root", groups=None) -> dict:
+        identity, group_list = self._normalize_identity(user, groups)
+        with self._lock:
+            self._ensure_open()
+            norm = self.normalize_path(path)
+            inode = self._lookup(norm)
+            if identity != "root" and inode.owner != identity:
+                raise PermissionDeniedError(
+                    f"permission denied for {identity!r}: only owner/root can chmod {norm!r}"
+                )
+            self._require_ancestors_execute(inode, identity, group_list)
+            try:
+                new_mode = int(mode)
+            except (TypeError, ValueError) as exc:
+                raise MetadataError(f"invalid mode: {mode!r}") from exc
+            if not 0 <= new_mode <= 0o7777:
+                raise MetadataError(f"mode out of range: {oct(new_mode)}")
+            record = {
+                "seq": self._seq + 1,
+                "ts": time.time(),
+                "op": "update",
+                "id": inode.id,
+                "fields": {"mode": new_mode},
+            }
+            self._apply_record(record)
+            self._append(record)
+            return self._public(inode, path=norm)
+
+    def _create_node(
+        self,
+        path: str,
+        kind: str,
+        mode: int,
+        *,
+        user: str = "root",
+        groups=None,
+        group: str | None = None,
+    ) -> dict:
+        identity, group_list = self._normalize_identity(user, groups)
         with self._lock:
             self._ensure_open()
             norm = self.normalize_path(path)
             parent, name = self._parent_of(norm)
+            self._require_dir_mutation(parent, identity, group_list)
             if name in self._children.get(parent.id, {}):
                 raise AlreadyExistsError(f"already exists: {norm}")
+            owner = identity
+            group_name = (
+                str(group)
+                if group
+                else (group_list[0] if group_list else owner)
+            )
             now = time.time()
             inode = Inode(
                 id=self._next_id,
@@ -488,6 +674,8 @@ class MetadataStore:
                 parent_id=parent.id,
                 kind=kind,
                 mode=int(mode),
+                owner=owner,
+                group=group_name,
                 mtime=now,
                 ctime=now,
             )
@@ -502,13 +690,18 @@ class MetadataStore:
             self._append(record)
             return self._public(inode, path=norm)
 
-    def delete(self, path: str) -> dict:
+    def delete(self, path: str, user: str = "root", groups=None) -> dict:
+        identity, group_list = self._normalize_identity(user, groups)
         with self._lock:
             self._ensure_open()
             norm = self.normalize_path(path)
             if norm == "/":
                 raise InvalidPathError("cannot delete the root directory")
             inode = self._lookup(norm)
+            parent = self._inodes.get(inode.parent_id)
+            if parent is None:
+                raise MetadataError(f"missing parent directory for {norm}")
+            self._require_dir_mutation(parent, identity, group_list)
             if inode.kind == "dir" and self._children.get(inode.id):
                 raise DirectoryNotEmptyError(f"directory not empty: {norm}")
             record = {
@@ -716,6 +909,8 @@ class MetadataStore:
             "parent_id": inode.parent_id,
             "kind": inode.kind,
             "mode": inode.mode,
+            "owner": inode.owner,
+            "group": inode.group,
             "size": inode.size,
             "version": inode.version,
             "mtime": inode.mtime,

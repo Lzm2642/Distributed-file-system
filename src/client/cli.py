@@ -33,6 +33,7 @@ from src.common.config import (
     DN_PORTS,
     LOG_DIR,
     MDS_PORT,
+    PARALLEL_WORKERS,
 )
 from src.common.errors import RPCError
 from src.common.logutil import setup_logging
@@ -173,20 +174,52 @@ def _open_client(args: argparse.Namespace) -> DFSClient:
         log_dir=args.log_dir,
         cache_dir=args.cache_dir,
         cache_ttl=args.cache_ttl,
+        cache_capacity=args.cache_capacity,
+        parallel_workers=args.parallel_workers,
+        user=args.user,
+        groups=args.groups,
     )
 
 
+def _parse_mode(value) -> int:
+    if isinstance(value, int):
+        return value
+    text = str(value).strip().lower()
+    try:
+        if text.startswith(("0o", "0x")):
+            return int(text, 0)
+        return int(text, 8)
+    except ValueError as exc:
+        raise ValueError(f"invalid permission mode: {value!r}") from exc
+
+
 def cmd_mkdir(args: argparse.Namespace) -> int:
+    mode = _parse_mode(getattr(args, "mode", "0o755"))
     with _open_client(args) as client:
-        result = client.mkdir(args.path)
-    print(f"OK mkdir {args.path} (inode={result['id']})")
+        result = client.mkdir(args.path, mode)
+    print(
+        f"OK mkdir {args.path} (inode={result['id']}, mode={oct(result['mode'])}, "
+        f"owner={result.get('owner')}, group={result.get('group')})"
+    )
     return 0
 
 
 def cmd_touch(args: argparse.Namespace) -> int:
+    mode = _parse_mode(getattr(args, "mode", "0o644"))
     with _open_client(args) as client:
-        result = client.touch(args.path)
-    print(f"OK touch {args.path} (inode={result['id']}, version={result['version']})")
+        result = client.touch(args.path, mode)
+    print(
+        f"OK touch {args.path} (inode={result['id']}, version={result['version']}, "
+        f"mode={oct(result['mode'])}, owner={result.get('owner')})"
+    )
+    return 0
+
+
+def cmd_chmod(args: argparse.Namespace) -> int:
+    mode = _parse_mode(args.mode)
+    with _open_client(args) as client:
+        result = client.chmod(args.path, mode)
+    print(f"OK chmod {args.path} (mode={oct(result['mode'])})")
     return 0
 
 
@@ -257,6 +290,10 @@ def _add_client_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--log-dir", default=LOG_DIR)
     parser.add_argument("--cache-dir", default=None)
     parser.add_argument("--cache-ttl", type=float, default=None)
+    parser.add_argument("--cache-capacity", type=int, default=None)
+    parser.add_argument("--parallel-workers", type=int, default=PARALLEL_WORKERS)
+    parser.add_argument("--user", default="root")
+    parser.add_argument("--groups", default=None, help="comma-separated group names")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -291,13 +328,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     mkdir = sub.add_parser("mkdir", help="create a directory")
     mkdir.add_argument("path")
+    mkdir.add_argument("--mode", default="0o755", help="permission bits, e.g. 700 or 0o755")
     _add_client_args(mkdir)
     mkdir.set_defaults(func=cmd_mkdir)
 
     touch = sub.add_parser("touch", help="create an empty file")
     touch.add_argument("path")
+    touch.add_argument("--mode", default="0o644", help="permission bits, e.g. 600 or 0o644")
     _add_client_args(touch)
     touch.set_defaults(func=cmd_touch)
+
+    chmod = sub.add_parser("chmod", help="change permission bits (owner/root only)")
+    chmod.add_argument("path")
+    chmod.add_argument("mode", help="octal permission bits, e.g. 600")
+    _add_client_args(chmod)
+    chmod.set_defaults(func=cmd_chmod)
 
     write = sub.add_parser("write", help="write a file (whole-file replace)")
     write.add_argument("path")
@@ -335,7 +380,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (RPCError, ClientError, OSError) as exc:
+    except (RPCError, ClientError, OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

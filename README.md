@@ -1,10 +1,12 @@
 # 分布式文件系统（课程设计第六题）
 
-Python 3.10+ 实现，自研轻量 RPC。当前进度：**三周计划 D1–D16 全部完成**
-（第一周骨架 + RPC、元数据持久化、chunk 存储、客户端七个基本操作、设计文档；
-第二周双副本写复制管道与 MDS 副本表、读写租约、客户端缓存与写时失效、
-DN 心跳故障检测、降级写与待修复登记、T1–T5 与 kill_dn 脚本、D14 日志收尾；
-第三周恢复闭环 D15 与全量矩阵/测试报告 D16）。
+Python 3.10+ 实现，自研轻量 RPC。当前进度：**D1–D20 全部完成并收尾**
+（第一周骨架/持久化/基本操作/设计文档；第二周双副本管道、副本表、租约、缓存、
+心跳/降级写/修复、T1–T5、日志收尾；第三周恢复闭环 D15、T1–T9 矩阵报告 D16、
+实验报告核心章节 D17–D18、加分项 D19、打包/演示/AI 说明 D20），并额外提供
+**本地 Web 操作控制台**（`python -m src.web.server`，标准库实现，无第三方依赖）。
+核心文档：`docs/design.md`、`docs/report.md`、`docs/test_report.md`、
+`docs/bonus.md`、`docs/ai_usage.md`、`docs/demo_rehearsal.md`、`docs/final_summary.md`。
 
 ## 已完成
 
@@ -212,12 +214,91 @@ DN 心跳故障检测、降级写与待修复登记、T1–T5 与 kill_dn 脚本
   `PYTHONHASHSEED=42`，一键运行 T1–T9 全部矩阵目标（含 T6 缓存写时失效、
   T7 租约超时释放、T8 MDS 崩溃恢复/租约恢复、T9 坏副本读路径/scrub/DN 重启
   上报修复）；
-- 新增 `docs/test_report.md`：环境、总体结果、T1–T9 矩阵表、105 项测试分类统计、
+- 新增 `docs/test_report.md`：环境、总体结果、T1–T9 矩阵表、测试分类统计、
   复现命令、心跳/修复/操作日志摘录与报告截图清单；
-- 全量 105 项测试通过；D15 恢复专项测试位于 `tests/test_d15_recovery.py`（4 项），
-  修复了 DN 重启上报后测试等待竞态与 RPC 服务端关闭连接问题；
-- 可选后续：D19 加分项（LRU/LFU、分块并行读写、权限、动态迁移等），不属于
-  D1–D16 必做范围。
+- 全量测试通过（当前 116 项，含可选 Web 控制台 4 项与 D19 加分项 7 项）；D15 恢复
+  专项测试位于 `tests/test_d15_recovery.py`（4 项），修复了 DN 重启上报后测试等待
+  竞态与 RPC 服务端关闭连接问题。
+
+### D17–D18：实验报告核心章节
+
+`docs/report.md` 已按报告 8 章骨架完成主体初稿（内容较完整，可按学校模板/页数要求
+节选代码块与压缩排版到 12–16 页，并补入实际截图）：
+
+- 摘要、问题分析与设计思路（架构、进程端口、RPC 接口、一致性模型与取舍）；
+- 实现细节（元数据与副本表、WAL/快照与恢复、租约状态机图、复制管道/降级写/恢复闭环、
+  缓存与失效、心跳故障检测）；
+- **关键代码逐段解释**：`WalLog.replay`/`MetadataStore._load/_apply_record/checkpoint`、
+  `DFSClient.write` 分块与管道、`DN put_chunk`/`forward_put`、`LeaseManager.acquire/
+  renew/release/require_write` 与 `commit_write`、`ClientCache.lookup/store/invalidate`、
+  心跳超时判定与 `RepairManager.scrub`；
+- 测试与运行情况（T1–T9 预期/实际表、日志摘录、测试期间发现并修复的典型 bug）、
+  结果分析、局限性、心得；
+- 第 5、6 章 AI 使用说明/反思为可直接核对的草稿模板（请按个人真实过程删改）。
+
+### D19：加分项（每项独立测试验证，详见 `docs/bonus.md`）
+
+| 加分项 | 实现要点 | CLI/配置 | 独立验证 |
+|---|---|---|---|
+| LRU 缓存替换 | `ClientCache` 内存 `OrderedDict`，命中 `move_to_end`，超容量淘汰 LRU 并删除其全部磁盘版本；统计 `lru_evictions` | `DFS_CACHE_CAPACITY` / `--cache-capacity` | `tests/test_bonus_lru.py`（2）PASS |
+| 校验和坏副本修复 | D15 `verify_chunk` + `report_bad_replica`/`scrub` + 健康源 `replicate_chunk` 重建，修复历史留证 | `repair_now` RPC / 读路径自愈 | `tests/test_bonus_checksum_repair.py`（1）+ D15（4）PASS |
+| 分块并行读写 | 每客户端惰性 `ThreadPoolExecutor`（默认 4），线程本地 DN RPC 连接；写并发上传+按索引组装+续约/失败清理；读并发取 chunk+按序校验拼接 | `DFS_PARALLEL_WORKERS` / `--parallel-workers` | `tests/test_bonus_parallel_io.py`（2）PASS |
+| 简单权限位 | `Inode.owner/group/mode` POSIX 9 位 owner/group/other；root 绕过；stat/list/open/commit_write/create/delete/chmod 检查；新增 `chmod` RPC/API/CLI | `--user/--groups/--mode`、`chmod` | `tests/test_bonus_permissions.py`（2）PASS |
+
+### D20：打包、AI 说明、演示彩排与提交清单
+
+- `docs/ai_usage.md`：AI 工具使用范围表、AI 出错与修正案例（伪同步写风险、心跳
+  端口 0、RPC 停止旧连接幽灵服务、缓存 reason、关闭顺序、测试竞态）、验证方法、
+  反思与改进建议（提交前请按个人实际使用情况核对/删改）；
+- `docs/demo_rehearsal.md`：5–8 分钟演示彩排脚本（启动/七操作/Web 控制台/杀 DN 心跳
+  判死与读切换/篡改重启修复/加分项展示/收尾/故障排查/离线兜底）；
+- `scripts/package.ps1`：按学号姓名生成 `学号_姓名.zip`：
+
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File scripts\package.ps1 -StudentId "你的学号" -Name "你的姓名"
+  ```
+
+  只打包 `src`、`tests`、`scripts`、`docs`、`README.md`，自动排除
+  `__pycache__`/`.pyc`、运行期 `logs/data/cache/run` 与 `.git`；
+- 提交清单：完整代码（`src/`、`tests/`、`scripts/`）、`README.md`、`docs/` 全部文档
+  （设计/测试报告/实验报告核心章节/加分项/AI 使用/彩排/原实施方案）、自动化测试
+  日志与截图（按 `docs/test_report.md` 与 `docs/demo_rehearsal.md` 采集）、最终
+  `学号_姓名.zip`。
+
+### 可选：本地 Web 操作控制台（`src/web/`）
+
+- 启动集群后运行：
+
+  ```powershell
+  python -m src.web.server --port 8080
+  # 打开浏览器访问 http://127.0.0.1:8080
+  ```
+
+  可选参数：`--bind-host`（HTTP 绑定地址）、`--host`/`--mds-port`/`--dn1-port`/
+  `--dn2-port`、`--log-dir`、`--cache-dir`、`--pids-file`；
+- 页面功能：
+  - **集群状态面板**：MDS ping/seq/inodes/clients、DN1/DN2 心跳状态
+    （alive/dead、misses、heartbeat_age、chunks/bytes、reported_count）、
+    待修复数、租约数、副本条目数；
+  - **文件操作**：`mkdir / touch / ls / stat / read / write / rm`，路径输入、
+    内容编辑与读取展示、目录列表点击跳转；
+  - **缓存与失效演示**：顶部“客户端身份”可切换 `web1`/`web2` 等多个长连接
+    `DFSClient`（各自缓存目录与失效监听）；显示当前客户端命中率、memory/disk
+    命中、stores、invalidations 等，并列出 `logs/ops-<client>.log` 的 detail；
+    如 web1 读缓存后 web2 写同一文件，MDS 推送 invalidate，web1 再读可见
+    `cache=miss/cache_reason=cold` 拿到新版本；
+  - **故障注入与修复**：DN 卡片提供“杀 DN / 重启 DN”按钮（基于 `run/pids.json`
+    与本机进程重启），可观察 `dn_status` 从 alive→dead（3 次心跳超时）与重启后
+    `report_chunks`；提供“触发巡检修复 (scrub)”按钮，展示 `detected_bad_replica`
+    / `repaired` 事件历史；
+  - **日志查看**：切换查看 `logs/mds.log`、`logs/dn-dn1.log`、`logs/dn-dn2.log`、
+    `logs/web.log`、`logs/client1.log` 等尾部日志；
+- 后端 JSON API（供页面/脚本调用）：`GET /api/status`、`/api/replicas`、
+  `/api/repairs`、`/api/ls`、`/api/stat`、`/api/read`、`/api/ops`、`/api/logs`；
+  `POST /api/mkdir`、`/api/touch`、`/api/write`、`/api/rm`、`/api/repair_now`、
+  `/api/kill_dn`、`/api/start_dn`；
+- 定位：本地演示/答辩工具，默认仅绑定 `127.0.0.1`，无鉴权/HTTPS，不应暴露到
+  公网；故障按钮只操作本机 pid 与 `run/pids.json`。
 
 ## 目录结构
 
@@ -238,11 +319,12 @@ Distributed-file-system/
 │   │   ├── server.py    # DN 入口，chunk RPC + 心跳线程 + replicate_chunk
 │   │   ├── replication.py  # 主从复制管道：转发、ack 校验、回滚错误
 │   │   └── storage.py   # chunk 落盘、校验和、重启恢复
-│   └── client/
-│       ├── fs.py        # DFSClient 客户端库（7 个操作 + 租约 + 缓存 + 降级写 + 操作日志）
-│       ├── cache.py     # 内存 + 磁盘 v<ver> 缓存、TTL、失效与命中率统计
-│       └── cli.py       # 命令行入口（文件操作 + serve + ping）
-├── tests/               # 105 项自动化测试
+│   ├── client/
+│   │   ├── fs.py        # DFSClient 客户端库（7 个操作 + 租约 + 缓存 + 降级写 + 操作日志）
+│   │   ├── cache.py     # 内存 + 磁盘 v<ver> 缓存、TTL、失效与命中率统计
+│   │   └── cli.py       # 命令行入口（文件操作 + serve + ping）
+│   └── web/             # 本地 Web 操作控制台（server.py + index.html）
+├── tests/               # 116 项自动化测试
 │   ├── test_rpc.py              (17)
 │   ├── test_metadata.py         (23)
 │   ├── test_mds_rpc.py          (5)
@@ -259,10 +341,20 @@ Distributed-file-system/
 │   ├── test_t4_dn_restart_repair.py     (1)
 │   ├── test_t5_client_restart_cache.py  (1)
 │   ├── test_d14_operation_logs.py       (1)
-│   └── test_d15_recovery.py             (4)
-├── scripts/             # start_all / stop_all / run_tests / demo_d5_d6 / kill_dn / run_t1_t5 / run_matrix_t1_t9
+│   ├── test_d15_recovery.py             (4)
+│   ├── test_web_console.py              (4)
+│   ├── test_bonus_lru.py                (2)
+│   ├── test_bonus_parallel_io.py        (2)
+│   ├── test_bonus_permissions.py        (2)
+│   └── test_bonus_checksum_repair.py    (1)
+├── scripts/             # start_all / stop_all / run_tests / demo_d5_d6 / kill_dn / run_t1_t5 / run_matrix_t1_t9 / package
 ├── docs/design.md       # 设计文档（D1-D16 定稿）
 ├── docs/test_report.md  # D16 测试矩阵报告与日志摘录
+├── docs/report.md       # D17-D18 实验报告核心章节（代码逐段解释/分析/体会）
+├── docs/bonus.md        # D19 加分项实现与独立验证
+├── docs/ai_usage.md     # D20 AI 使用说明与反思（提交版草稿）
+├── docs/demo_rehearsal.md  # D20 演示彩排清单
+├── docs/final_summary.md   # D1-D20 最终收尾总结与提交检查清单
 └── README.md
 ```
 
@@ -293,18 +385,21 @@ Distributed-file-system/
 全局参数写在子命令之后：`--host`（默认 127.0.0.1）、`--mds-port`（8000）、
 `--dn1-port`（8001）、`--dn2-port`（8002）、`--name`（决定日志名，默认
 `client-cli`）、`--log-dir`（默认 `logs`）、`--cache-dir`（默认项目
-`cache/<name>`）、`--cache-ttl`（默认 5 秒）。
+`cache/<name>`）、`--cache-ttl`（默认 5 秒）、`--cache-capacity`（LRU 容量，默认 8）、
+`--parallel-workers`（分块并行 I/O 线程数，默认 4）、`--user`（默认 root）、
+`--groups`（逗号分隔组名）。`mkdir`/`touch` 支持 `--mode`（如 `700`/`0o640`）。
 `serve` 另有 `--cache-dir`、`--mds-host`、`--mds-port`（启动后向 MDS 注册失效端点）。
 
 | 子命令 | 用法 | 说明 |
 |---|---|---|
-| `mkdir` | `mkdir /docs` | 创建目录 |
-| `touch` | `touch /docs/a.txt` | 创建空文件（已存在则返回原文件） |
-| `write` | `write /docs/a.txt --text "hi"` / `--file local.bin` / 标准输入 | 整文件覆盖写 |
-| `read` | `read /docs/a.txt` / `--out local.bin` | 输出到标准输出或保存到本地文件 |
+| `mkdir` | `mkdir /docs --mode 700 --user alice --groups dev,alice` | 创建目录（可设权限/属主/组） |
+| `touch` | `touch /docs/a.txt --mode 640` | 创建空文件（已存在则返回原文件） |
+| `write` | `write /docs/a.txt --text "hi"` / `--file local.bin` / 标准输入 | 整文件覆盖写（租约+双副本+并行分块） |
+| `read` | `read /docs/a.txt` / `--out local.bin` | 输出到标准输出或保存到本地文件（缓存+并行分块） |
 | `rm` | `rm /docs/a.txt` | 删除文件或空目录 |
-| `stat` | `stat /docs/a.txt` | JSON 输出 inode 属性（含 chunks/checksum/replicas） |
+| `stat` | `stat /docs/a.txt` | JSON 输出 inode 属性（含 owner/group/mode/chunks/replicas） |
 | `ls` | `ls /docs` | 列出目录内容 |
+| `chmod` | `chmod /docs/a.txt 600` | 修改权限位（属主或 root） |
 | `serve` | `serve --name client1 --port 8011` | 客户端 RPC 服务 |
 | `ping` | `ping all` | 健康检查 MDS / DN / 客户端 |
 
@@ -371,7 +466,7 @@ powershell -ExecutionPolicy Bypass -File scripts\run_tests.ps1
 python -m unittest discover -s tests -t . -v
 ```
 
-当前共 **105 项测试**，覆盖：
+当前共 **116 项测试**，覆盖：
 
 - RPC（17）：正常调用、持久连接、大包、远端异常、超时重连、并发、故障延迟/丢包；
 - 元数据（23）：命名空间操作、路径规则、错误场景、WAL 回放、快照往返、
@@ -401,7 +496,12 @@ python -m unittest discover -s tests -t . -v
   stat/ls/rm 的 inode、租约、副本、降级、通知与缓存命中率字段）；
 - D15 恢复闭环（4）：读路径发现篡改副本→MDS 上报→从健康副本重建、`repair_now`
   巡检同时修复缺失与校验和损坏副本、DN 重启上报 checksum 不符自动重建、MDS 崩溃
-  重启后 `leases.json` 恢复租约且 `pending_repairs` 副本表条目保留并最终补齐。
+  重启后 `leases.json` 恢复租约且 `pending_repairs` 副本表条目保留并最终补齐；
+- Web 控制台（4）：页面/状态/日志与参数校验、文件操作与缓存命中/操作日志、
+  两个浏览器客户端写时失效推送、`repair_now` 坏副本修复与故障 API 校验；
+- D19 加分项（7）：LRU 内存/磁盘淘汰与重启容量恢复（2）、分块并行上传/下载并发与
+  顺序正确性（2）、owner/group/other 权限与 chmod/root/目录遍历（2）、校验和坏副本
+  独立重建验证（1）。
 
 ## 崩溃恢复验证（手动）
 
@@ -446,7 +546,8 @@ DN 同理：`put_chunk` → 杀 DN → 重启 → `get_chunk` 成功，`chunks/`
   重新登记并上报清单；
 - 租约过期仅在读写路径的 `open` 与释放/续约时强制，`rm/delete` 暂不参与租约
   冲突；客户端自动重试 `LEASE_BUSY` 最长等待 `lease_wait_timeout`（默认 5s）；
-- 缓存 TTL 从写入缓存时起算，不做滑动续期；未实现 LRU/LFU 淘汰（D19 加分项）；
+- 缓存 TTL 从写入缓存时起算，不做滑动续期；D19 已实现容量受控的 LRU（按条目数
+  默认 8，内存超限淘汰并清磁盘，磁盘旧条目按需清理），未实现 LFU/字节容量上限；
   缓存目录按客户端名共享，跨集群数据目录复用前需清理 `cache/`；
 - 缓存失效推送是尽力而为：推送失败不影响已提交的元数据，客户端靠打开时版本
   校验与 TTL 兜底；客户端已退出或 MDS 重启后未重新注册的端点在下次打开时自然
@@ -455,21 +556,33 @@ DN 同理：`put_chunk` → 杀 DN → 重启 → `get_chunk` 成功，`chunks/`
 - 主副本转发失败后仅回滚本地副本，下游若已写入但 ack 丢失，由客户端清理
   尽力删除（客户端也失败时可能留下未被元数据引用的孤儿 chunk）；
 - MDS 单点（题目允许，与 GFS 一致）；
-- 未实现 `rename`、权限控制、目录递归删除。
+- D19 权限为课程级 POSIX 9 位模型（属主/组/其他 + root 绕过，组名字符串，无真实
+  鉴权/ACL/SUID/sticky，`update` 管理接口不受权限检查）；并行 I/O 默认 4 线程、每线程
+  独立 RPC 连接，chunk 数少时自动顺序；未实现 `rename`、目录递归删除。
 
-## D15–D16 验证入口
+## D15–D20 验证、演示与打包入口
 
 ```powershell
-# 全量测试（105 项）
+# 全量测试（116 项）
 powershell -ExecutionPolicy Bypass -File scripts\run_tests.ps1
 
 # T1-T9 全量故障/恢复矩阵（固定随机种子 42）
 powershell -ExecutionPolicy Bypass -File scripts\run_matrix_t1_t9.ps1
 
+# D19 加分项独立测试
+python -m unittest -v tests.test_bonus_lru tests.test_bonus_parallel_io tests.test_bonus_permissions tests.test_bonus_checksum_repair
+
 # 手动故障注入演示
 powershell -ExecutionPolicy Bypass -File scripts\start_all.ps1
 powershell -ExecutionPolicy Bypass -File scripts\kill_dn.ps1 -Name dn1
+
+# 生成提交压缩包（学号_姓名.zip）
+powershell -ExecutionPolicy Bypass -File scripts\package.ps1 -StudentId "你的学号" -Name "你的姓名"
 ```
 
-测试矩阵结果、日志摘录与截图清单见 `docs/test_report.md`。D1–D16 必做任务已全部
-完成；后续可选 D19 加分项（LRU/LFU 缓存替换、分块并行读写、权限控制、动态迁移等）。
+- 测试矩阵与截图清单：`docs/test_report.md`；
+- 实验报告核心章节：`docs/report.md`；
+- 加分项细节：`docs/bonus.md`；
+- AI 使用说明与反思：`docs/ai_usage.md`；
+- 演示彩排：`docs/demo_rehearsal.md`；
+- D1–D20 全部完成，可按学校模板排版报告并打包提交。

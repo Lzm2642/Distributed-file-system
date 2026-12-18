@@ -19,8 +19,9 @@ import os
 import threading
 import time
 import uuid
+from collections import OrderedDict
 
-from src.common.config import CACHE_TTL_SECONDS
+from src.common.config import CACHE_CAPACITY, CACHE_TTL_SECONDS
 
 
 class ClientCache:
@@ -29,13 +30,17 @@ class ClientCache:
         root_dir: str,
         *,
         ttl: float = CACHE_TTL_SECONDS,
+        capacity: int | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self.root_dir = root_dir
         self.ttl = max(float(ttl), 0.0)
+        self.capacity = max(
+            int(CACHE_CAPACITY if capacity is None else capacity), 1
+        )
         self.logger = logger or logging.getLogger("client.cache")
         self._lock = threading.RLock()
-        self._memory: dict[str, dict] = {}
+        self._memory: OrderedDict[str, dict] = OrderedDict()
         self._stats = {
             "hits": 0,
             "misses": 0,
@@ -45,6 +50,7 @@ class ClientCache:
             "disk_stores": 0,
             "evictions": 0,
             "ttl_evictions": 0,
+            "lru_evictions": 0,
             "invalidations": 0,
             "invalidations_evicted": 0,
         }
@@ -64,6 +70,7 @@ class ClientCache:
             result["memory_entries"] = len(self._memory)
             result["cache_dir"] = self.root_dir
             result["ttl"] = self.ttl
+            result["capacity"] = self.capacity
             return result
 
     # ------------------------------------------------------------------ paths
@@ -132,6 +139,20 @@ class ClientCache:
             os.rmdir(os.path.join(self.root_dir, f"v{int(version)}"))
         except OSError:
             pass
+
+    def _enforce_capacity_locked(self, *, protect_path: str | None = None) -> None:
+        while len(self._memory) > self.capacity:
+            victim_path, victim = self._memory.popitem(last=False)
+            if victim_path == protect_path and len(self._memory) == 0:
+                self._memory[victim_path] = victim
+                break
+            self._stats["lru_evictions"] += 1
+            self._stats["evictions"] += 1
+            self._delete_disk_all_versions(int(victim["inode_id"]))
+            self.logger.info(
+                "LRU evicted cache entry path=%s inode=%s version=%s",
+                victim_path, victim.get("inode_id"), victim.get("version"),
+            )
 
     def _delete_disk_all_versions(self, inode_id: int) -> int:
         removed = 0
@@ -203,6 +224,7 @@ class ClientCache:
                     self._stats["ttl_evictions"] += 1
                     reason = "ttl_expired"
                 else:
+                    self._memory.move_to_end(path)
                     self._stats["hits"] += 1
                     self._stats["memory_hits"] += 1
                     return bytes(entry["data"]), "memory", None
@@ -270,6 +292,8 @@ class ClientCache:
                 "cached_at": cached_at,
                 "data": data,
             }
+            self._memory.move_to_end(path)
+            self._enforce_capacity_locked(protect_path=path)
             self._stats["hits"] += 1
             self._stats["disk_hits"] += 1
             return data, "disk", None
@@ -293,6 +317,7 @@ class ClientCache:
         }
         with self._lock:
             self._memory[path] = entry
+            self._memory.move_to_end(path)
             self._stats["stores"] += 1
             try:
                 self._cleanup_old_versions(inode_id, version)
@@ -316,6 +341,7 @@ class ClientCache:
                     "failed to persist cache entry inode=%s version=%s: %s",
                     inode_id, version, exc,
                 )
+            self._enforce_capacity_locked(protect_path=path)
         return entry
 
     # ------------------------------------------------------------ invalidation

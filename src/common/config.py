@@ -46,6 +46,8 @@ LEASE_SWEEP_INTERVAL = float(os.environ.get("DFS_LEASE_SWEEP_INTERVAL", "0.5"))
 LEASE_RETRY_TIMEOUT = float(os.environ.get("DFS_LEASE_RETRY_TIMEOUT", "5.0"))
 LEASE_RETRY_POLL = float(os.environ.get("DFS_LEASE_RETRY_POLL", "0.05"))
 CACHE_TTL_SECONDS = float(os.environ.get("DFS_CACHE_TTL", "5.0"))
+CACHE_CAPACITY = int(os.environ.get("DFS_CACHE_CAPACITY", "8"))
+PARALLEL_WORKERS = int(os.environ.get("DFS_PARALLEL_WORKERS", "4"))
 INVALIDATE_TIMEOUT = float(os.environ.get("DFS_INVALIDATE_TIMEOUT", "1.0"))
 
 HEARTBEAT_INTERVAL = float(os.environ.get("DFS_HEARTBEAT_INTERVAL", "1.0"))

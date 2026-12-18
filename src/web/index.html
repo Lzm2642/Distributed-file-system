@@ -1,0 +1,698 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>分布式文件系统 Web 控制台</title>
+<style>
+  :root {
+    --bg: #f2f5fb;
+    --card: #ffffff;
+    --text: #1c2434;
+    --muted: #6b778c;
+    --line: #e2e8f2;
+    --primary: #2f6fed;
+    --primary-dark: #1f58c9;
+    --ok: #17935b;
+    --ok-bg: #e6f7ee;
+    --bad: #d64545;
+    --bad-bg: #fdecec;
+    --warn: #b26a00;
+    --warn-bg: #fff4df;
+    --code-bg: #f6f8fc;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: "Segoe UI", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+    font-size: 14px;
+  }
+  header {
+    background: linear-gradient(120deg, #152a5a 0%, #224f9f 55%, #2f6fed 100%);
+    color: #fff; padding: 22px 28px 20px;
+  }
+  header h1 { margin: 0 0 6px; font-size: 24px; letter-spacing: 0.5px; }
+  header .sub { color: #c9d8fb; font-size: 13px; }
+  .header-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; justify-content: space-between; }
+  .client-box {
+    display: flex; align-items: center; gap: 8px; background: rgba(255,255,255,0.12);
+    padding: 8px 12px; border-radius: 10px;
+  }
+  .client-box input {
+    width: 130px; padding: 6px 8px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.4);
+    background: rgba(255,255,255,0.92); color: #152a5a; font-weight: 600;
+  }
+  main { max-width: 1440px; margin: 18px auto 40px; padding: 0 18px; }
+  .grid { display: grid; grid-template-columns: 1.25fr 1fr; gap: 14px; align-items: start; }
+  .stack { display: flex; flex-direction: column; gap: 14px; }
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+    padding: 16px 18px; box-shadow: 0 2px 8px rgba(24, 47, 96, 0.05);
+  }
+  .card h2 { margin: 0 0 12px; font-size: 16px; display: flex; align-items: center; gap: 8px; }
+  .card h2 .hint { font-size: 12px; color: var(--muted); font-weight: 400; }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .row + .row { margin-top: 10px; }
+  label { color: var(--muted); font-size: 13px; }
+  input[type="text"], textarea, select {
+    border: 1px solid #cfd8e8; border-radius: 8px; padding: 8px 10px;
+    font-family: inherit; font-size: 13px; color: var(--text); background: #fff;
+  }
+  input[type="text"]:focus, textarea:focus, select:focus { outline: 2px solid #b9d0ff; border-color: var(--primary); }
+  .grow { flex: 1; min-width: 180px; }
+  textarea { width: 100%; resize: vertical; line-height: 1.5; }
+  button {
+    border: none; border-radius: 8px; padding: 8px 13px; cursor: pointer;
+    background: var(--primary); color: #fff; font-size: 13px; font-weight: 600;
+    transition: filter 0.15s ease;
+  }
+  button:hover { filter: brightness(0.94); }
+  button:disabled { opacity: 0.55; cursor: not-allowed; }
+  button.secondary { background: #eaf0fb; color: #24447f; }
+  button.success { background: #1c9c64; }
+  button.danger { background: #d64545; }
+  button.warn { background: #c47a0b; }
+  button.small { padding: 5px 9px; font-size: 12px; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px;
+    border-radius: 999px; font-size: 12px; font-weight: 600;
+  }
+  .badge.ok { background: var(--ok-bg); color: var(--ok); }
+  .badge.bad { background: var(--bad-bg); color: var(--bad); }
+  .badge.warn { background: var(--warn-bg); color: var(--warn); }
+  .badge.info { background: #eaf0fb; color: #24447f; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: #9aa7bd; }
+  .dot.ok { background: var(--ok); }
+  .dot.bad { background: var(--bad); }
+  .dot.warn { background: var(--warn); }
+  .summary-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+  .mds-line { display: flex; flex-wrap: wrap; gap: 14px; color: var(--muted); font-size: 13px; margin-bottom: 10px; }
+  .mds-line strong { color: var(--text); }
+  .dn-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .dn-card { border: 1px solid var(--line); border-radius: 10px; padding: 11px 12px; background: #fafcff; }
+  .dn-card.alive { border-color: #bfe6d2; background: #f4fcf8; }
+  .dn-card.dead { border-color: #f3c2c2; background: #fff7f7; }
+  .dn-title { display: flex; align-items: center; justify-content: space-between; margin-bottom: 7px; }
+  .dn-title strong { font-size: 15px; }
+  .kv { display: grid; grid-template-columns: 78px 1fr; gap: 4px 8px; font-size: 12px; color: var(--muted); }
+  .kv b { color: var(--text); font-weight: 600; }
+  .stat-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+  .stat-tile { background: var(--code-bg); border-radius: 8px; padding: 8px 9px; border: 1px solid #e9eef8; }
+  .stat-tile .label { color: var(--muted); font-size: 11px; }
+  .stat-tile .value { font-size: 17px; font-weight: 700; margin-top: 2px; color: #1d3a72; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 6px 7px; border-bottom: 1px solid #edf1f8; vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; background: #f8fafd; position: sticky; top: 0; }
+  tbody tr:hover { background: #f7faff; }
+  .table-wrap { max-height: 260px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
+  pre {
+    margin: 0; padding: 10px 12px; background: var(--code-bg); border: 1px solid #e5ebf5;
+    border-radius: 8px; font-family: Consolas, "Courier New", monospace; font-size: 12px;
+    line-height: 1.45; white-space: pre-wrap; word-break: break-all; max-height: 260px; overflow: auto;
+  }
+  .result-line { font-size: 12.5px; margin-top: 8px; min-height: 18px; word-break: break-all; }
+  .result-line.ok { color: var(--ok); }
+  .result-line.err { color: var(--bad); }
+  .muted { color: var(--muted); }
+  .small { font-size: 12px; }
+  .divider { height: 1px; background: var(--line); margin: 12px 0; }
+  .clickable { color: var(--primary-dark); cursor: pointer; text-decoration: underline; }
+  .log-line { font-family: Consolas, monospace; font-size: 11.5px; padding: 1px 0; white-space: pre-wrap; word-break: break-all; }
+  .flex-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .cache-note { font-size: 12px; color: var(--muted); margin-top: 8px; line-height: 1.5; }
+  code { background: #eef3fb; border-radius: 4px; padding: 1px 4px; font-family: Consolas, monospace; font-size: 12px; }
+  @media (max-width: 1050px) {
+    .grid { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 620px) {
+    .dn-grid { grid-template-columns: 1fr; }
+    .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="header-row">
+    <div>
+      <h1>分布式文件系统 Web 控制台</h1>
+      <div class="sub">MDS 元数据 · 双副本 DN · 读写租约 · 客户端缓存 · 心跳与坏副本修复</div>
+    </div>
+    <div class="client-box">
+      <span>客户端身份</span>
+      <input id="clientName" type="text" value="web1" list="clientList" title="用于租约/缓存/操作日志，可切换 web1 / web2">
+      <datalist id="clientList"></datalist>
+      <button class="secondary" id="refreshBtn" onclick="refreshAll()">刷新</button>
+    </div>
+  </div>
+</header>
+
+<main>
+  <div id="globalMessage" class="result-line"></div>
+  <div class="grid">
+    <div class="stack">
+      <!-- Cluster status + fault injection -->
+      <section class="card">
+        <div class="flex-between">
+          <h2>集群状态 <span class="hint">MDS 心跳监控 / 副本修复</span></h2>
+          <div class="summary-row" id="summaryBadges" style="margin-bottom:0"></div>
+        </div>
+        <div id="statusErrors" class="result-line err"></div>
+        <div class="mds-line" id="mdsInfo"><span>正在连接 MDS...</span></div>
+        <div class="dn-grid" id="dnCards"></div>
+        <div class="divider"></div>
+        <div class="flex-between">
+          <div class="row">
+            <button class="warn" onclick="repairNow()" id="repairNowBtn">触发巡检修复 (scrub)</button>
+            <button class="secondary" onclick="refreshStatus()">刷新状态</button>
+          </div>
+          <span class="small muted">故障注入：杀 DN 后等待约 3s 心跳判死；重启 DN 会重新上报清单并补齐副本</span>
+        </div>
+        <div id="repairActionLine" class="result-line"></div>
+      </section>
+
+      <!-- File operations -->
+      <section class="card">
+        <h2>文件操作 <span class="hint">当前客户端：<span id="currentClientLabel">web1</span></span></h2>
+        <div class="row">
+          <label for="pathInput">路径</label>
+          <input id="pathInput" class="grow" type="text" value="/web-demo.txt" placeholder="/dir/file.txt">
+          <button class="secondary small" onclick="setPath('/')">根目录</button>
+          <button class="secondary small" onclick="setPath('/web-demo.txt')">示例文件</button>
+        </div>
+        <div class="row">
+          <button onclick="fileOp('mkdir')">mkdir</button>
+          <button onclick="fileOp('touch')">touch</button>
+          <button onclick="fileOp('ls')">ls</button>
+          <button onclick="fileOp('stat')">stat</button>
+          <button class="success" onclick="fileOp('read')">read</button>
+          <button class="danger" onclick="fileOp('rm')">rm</button>
+        </div>
+        <div class="row" style="margin-top:12px">
+          <label for="writeContent">写入内容</label>
+        </div>
+        <textarea id="writeContent" rows="4">hello from web console</textarea>
+        <div class="row" style="margin-top:8px">
+          <button class="success" onclick="fileOp('write')">写入 / 覆盖文件</button>
+          <span class="small muted">write 会使用写租约、双副本管道与 commit_write</span>
+        </div>
+        <div id="fileResultLine" class="result-line"></div>
+        <div class="divider"></div>
+        <div class="row">
+          <label>读取结果</label>
+          <span id="readMeta" class="small muted"></span>
+        </div>
+        <textarea id="readOutput" rows="5" readonly placeholder="点击 read 后在此显示文件内容"></textarea>
+        <div class="divider"></div>
+        <div class="row" style="justify-content:space-between">
+          <label>目录列表 / stat</label>
+          <span id="lsMeta" class="small muted"></span>
+        </div>
+        <div class="table-wrap" id="lsTableWrap" style="margin-top:6px; display:none">
+          <table>
+            <thead><tr><th>类型</th><th>名称</th><th>大小</th><th>版本</th><th>inode</th><th>路径</th></tr></thead>
+            <tbody id="lsBody"></tbody>
+          </table>
+        </div>
+        <pre id="statOutput" style="margin-top:8px; display:none"></pre>
+      </section>
+
+      <!-- Cache + ops log -->
+      <section class="card">
+        <div class="flex-between">
+          <h2>客户端缓存与操作日志 <span class="hint">当前客户端 <span id="cacheClientLabel">web1</span></span></h2>
+          <div class="row">
+            <button class="secondary small" onclick="refreshOps()">刷新日志</button>
+          </div>
+        </div>
+        <div id="cacheMeta" class="row" style="margin-bottom:8px"></div>
+        <div class="stat-grid" id="cacheStats"></div>
+        <div class="cache-note">
+          缓存命中率与 write 失效演示：用 web1 读取文件（首次 miss 并写入磁盘缓存），再点一次读取（命中内存/磁盘）；
+          把顶部客户端改为 web2 写同一文件，MDS 会把 invalidate 推送给 web1，再用 web1 读取可观察缓存失效并拿到新版本。
+        </div>
+        <div class="divider"></div>
+        <div class="table-wrap" style="max-height:320px">
+          <table>
+            <thead><tr><th>时间</th><th>操作</th><th>文件</th><th>ver</th><th>结果</th><th>detail</th></tr></thead>
+            <tbody id="opsBody"></tbody>
+          </table>
+        </div>
+        <div id="opsMeta" class="small muted" style="margin-top:6px"></div>
+      </section>
+    </div>
+
+    <div class="stack">
+      <!-- Pending repairs + history -->
+      <section class="card">
+        <div class="flex-between">
+          <h2>副本修复 <span class="hint">pending_repairs / repair_history</span></h2>
+          <span id="repairCounts" class="small muted"></span>
+        </div>
+        <label>待修复副本（pending）</label>
+        <div class="table-wrap" style="margin-top:6px; max-height:150px">
+          <table>
+            <thead><tr><th>chunk_id</th><th>replicas</th><th>pending</th><th>state</th><th>版本</th></tr></thead>
+            <tbody id="pendingBody"></tbody>
+          </table>
+        </div>
+        <div class="divider"></div>
+        <label>修复历史（detected_bad_replica / repaired）</label>
+        <div class="table-wrap" style="margin-top:6px; max-height:220px">
+          <table>
+            <thead><tr><th>时间</th><th>action</th><th>chunk_id</th><th>dn/source</th><th>target</th><th>reason</th></tr></thead>
+            <tbody id="historyBody"></tbody>
+          </table>
+        </div>
+        <div id="repairResult" class="result-line"></div>
+      </section>
+
+      <!-- Component logs -->
+      <section class="card">
+        <div class="flex-between">
+          <h2>服务端日志 <span class="hint">logs/&lt;component&gt;.log</span></h2>
+          <div class="row">
+            <select id="logComponent">
+              <option value="mds">mds</option>
+              <option value="dn-dn1">dn-dn1</option>
+              <option value="dn-dn2">dn-dn2</option>
+              <option value="web">web</option>
+              <option value="client1">client1</option>
+              <option value="client2">client2</option>
+            </select>
+            <button class="secondary small" onclick="refreshLogs()">查看日志</button>
+          </div>
+        </div>
+        <pre id="componentLog" style="margin-top:8px">点击“查看日志”加载最近日志行</pre>
+      </section>
+
+      <section class="card">
+        <h2>使用提示</h2>
+        <div class="small muted" style="line-height:1.7">
+          1. 先在终端启动集群：<code>scripts\start_all.ps1</code>，再运行本页：<code>python -m src.web.server</code>。<br>
+          2. <b>缓存演示</b>：保持客户端 web1 连续两次 read，观察下方 cache 命中率与操作日志 detail.cache；切到 web2 写同一文件再切回 web1 读取。<br>
+          3. <b>故障/修复演示</b>：写入一个文件（双副本），点 DN1 的“杀 DN”；等待心跳判死后 read 自动切 DN2；给 DN1 点“重启”，观察 DN 上报清单；也可手工篡改 <code>data\dn\dn1\chunks\*.dat</code> 后点“触发巡检修复”。<br>
+          4. 顶部客户端名决定租约 owner、缓存目录 <code>cache/&lt;name&gt;</code> 与操作日志 <code>logs/ops-&lt;name&gt;.log</code>。
+        </div>
+      </section>
+    </div>
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+function esc(value) {
+  return String(value === undefined || value === null ? "" : value)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+
+function fmtTime(ts) {
+  if (ts === undefined || ts === null) return "-";
+  const value = typeof ts === "number" && ts < 1e12 ? ts * 1000 : ts;
+  const d = new Date(value);
+  if (isNaN(d.getTime())) return String(ts);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
+}
+
+function clientName() {
+  return ($("clientName").value || "web1").trim() || "web1";
+}
+
+function setMessage(text, isError) {
+  const el = $("globalMessage");
+  if (!el) return;
+  el.textContent = text || "";
+  el.className = "result-line " + (isError ? "err" : "ok");
+}
+
+function setLine(id, text, isError) {
+  const el = $(id);
+  if (!el) return;
+  el.textContent = text || "";
+  el.className = "result-line " + (isError ? "err" : "ok");
+}
+
+async function apiGet(path, params) {
+  const qs = new URLSearchParams();
+  Object.keys(params || {}).forEach((key) => {
+    if (params[key] !== undefined && params[key] !== null) qs.set(key, params[key]);
+  });
+  const url = path + (qs.toString() ? "?" + qs.toString() : "");
+  const response = await fetch(url, { cache: "no-store" });
+  let data;
+  try { data = await response.json(); }
+  catch (err) { throw { code: "HTTP_" + response.status, message: "响应不是 JSON" }; }
+  if (!data.ok) throw data.error || { code: "ERROR", message: "请求失败" };
+  return data.result;
+}
+
+async function apiPost(path, body) {
+  const response = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body || {}),
+  });
+  let data;
+  try { data = await response.json(); }
+  catch (err) { throw { code: "HTTP_" + response.status, message: "响应不是 JSON" }; }
+  if (!data.ok) throw data.error || { code: "ERROR", message: "请求失败" };
+  return data.result;
+}
+
+function errorText(err) {
+  if (!err) return "unknown error";
+  let text = (err.code ? `[${err.code}] ` : "") + (err.message || String(err));
+  if (err.details && Object.keys(err.details).length) {
+    text += " details=" + JSON.stringify(err.details);
+  }
+  return text;
+}
+
+// ---------------------------------------------------------------- status
+function renderMds(data) {
+  const info = data.mds;
+  const errors = data.errors || {};
+  const el = $("mdsInfo");
+  if (!info) {
+    el.innerHTML = `<span class="badge bad"><span class="dot bad"></span>MDS 离线</span>
+      <span>${esc(errors.ping || "无法连接 MDS")}</span>`;
+    return;
+  }
+  el.innerHTML = `
+    <span class="badge ok"><span class="dot ok"></span>MDS 在线</span>
+    <span>address <strong>${esc(data.host)}:${esc(data.mds_port)}</strong></span>
+    <span>pid <strong>${esc(info.pid)}</strong></span>
+    <span>seq <strong>${esc(info.seq)}</strong></span>
+    <span>inodes <strong>${esc(info.inodes)}</strong></span>
+    <span>registered clients <strong>${esc(info.clients)}</strong></span>`;
+}
+
+function renderDns(data) {
+  const monitor = data.dn_monitor || {};
+  const dns = monitor.dns || {};
+  const pings = data.dns_pings || {};
+  const container = $("dnCards");
+  const ids = Object.keys(data.dn_ports || dns);
+  container.innerHTML = ids.map((id) => {
+    const state = dns[id];
+    const ping = pings[id] || {};
+    const status = state ? state.status : (ping.ok ? "unknown" : "offline");
+    const cls = status === "alive" ? "alive" : (status === "dead" || status === "offline" ? "dead" : "");
+    const badgeCls = status === "alive" ? "ok" : (status === "dead" || status === "offline" ? "bad" : "warn");
+    const statusText = state ? state.status : (ping.ok ? "心跳未注册" : "不可达");
+    const port = data.dn_ports[id];
+    return `<div class="dn-card ${cls}" data-dn="${esc(id)}">
+      <div class="dn-title">
+        <strong>${esc(id)} <span class="small muted">:${esc(port)}</span></strong>
+        <span class="badge ${badgeCls}"><span class="dot ${badgeCls}"></span>${esc(statusText)}</span>
+      </div>
+      <div class="kv">
+        <span>Ping</span><b>${ping.ok ? "OK pid=" + esc(ping.info && ping.info.pid) : "FAIL " + esc(ping.error || "")}</b>
+        <span>心跳 misses</span><b>${state ? esc(state.misses) + " / " + esc(state.miss_limit) : "-"}</b>
+        <span>心跳年龄</span><b>${state ? esc(state.heartbeat_age) + "s" : "-"}</b>
+        <span>chunks / bytes</span><b>${state ? esc(state.chunks) + " / " + esc(state.total_bytes) : "-"}</b>
+        <span>上报清单</span><b>${state ? (state.needs_report ? "pending..." : "reported " + esc(state.reported_count)) : "-"}</b>
+        <span>transitions</span><b>${state ? esc(state.transitions) : "-"}</b>
+      </div>
+      <div class="row" style="margin-top:9px">
+        <button class="danger small" onclick="killDn('${esc(id)}')">杀 DN</button>
+        <button class="success small" onclick="startDn('${esc(id)}')">重启 DN</button>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+function renderCache(data) {
+  const name = clientName();
+  $("currentClientLabel").textContent = name;
+  $("cacheClientLabel").textContent = name;
+  const info = (data.web_clients || {})[name];
+  const cache = (info && info.cache) || {
+    hits: 0, misses: 0, hit_rate: 0, memory_hits: 0, disk_hits: 0,
+    stores: 0, memory_entries: 0, invalidations: 0, ttl_evictions: 0,
+  };
+  $("cacheMeta").innerHTML = info
+    ? `<span class="badge info">client_id ${esc(info.client_id)}</span>
+       <span class="badge ${info.push_registered ? "ok" : "warn"}">推送失效：${info.push_registered ? "已注册" : "未注册/待注册"}</span>
+       <span class="small muted">cache dir: ${esc(cache.cache_dir || "-")}</span>`
+    : `<span class="badge info">新客户端，首次 read/write 后注册失效端点</span>`;
+  const tiles = [
+    ["hits", cache.hits], ["misses", cache.misses],
+    ["hit_rate", Number(cache.hit_rate || 0).toFixed(3)],
+    ["memory_hits", cache.memory_hits], ["disk_hits", cache.disk_hits],
+    ["stores", cache.stores], ["memory_entries", cache.memory_entries],
+    ["invalidations", cache.invalidations],
+  ];
+  $("cacheStats").innerHTML = tiles.map(([label, value]) =>
+    `<div class="stat-tile"><div class="label">${esc(label)}</div><div class="value">${esc(value)}</div></div>`
+  ).join("");
+}
+
+function renderRepairs(data) {
+  const pending = (data.pending_repairs && data.pending_repairs.repairs) || [];
+  const history = (data.repair_history && data.repair_history.events) || [];
+  const pendingBody = $("pendingBody");
+  pendingBody.innerHTML = pending.length ? pending.map((item) => `
+    <tr>
+      <td><code>${esc(item.chunk_id)}</code></td>
+      <td>${esc((item.replicas || []).join(",") || "-")}</td>
+      <td>${esc((item.pending_replicas || []).join(",") || "-")}</td>
+      <td>${esc(item.state || "-")}</td>
+      <td>v${esc(item.version)} / inode ${esc(item.inode_id)}</td>
+    </tr>`).join("") : `<tr><td colspan="5" class="muted">无待修复副本（healthy）</td></tr>`;
+  const historyBody = $("historyBody");
+  historyBody.innerHTML = history.length ? history.slice().reverse().map((event) => `
+    <tr>
+      <td>${esc(fmtTime(event.ts))}</td>
+      <td><span class="badge ${event.action === "repaired" ? "ok" : (event.action === "detected_bad_replica" ? "warn" : "bad")}">${esc(event.action)}</span></td>
+      <td><code>${esc(event.chunk_id)}</code></td>
+      <td>${esc(event.source || event.dn_id || "-")}</td>
+      <td>${esc(event.target || "-")}</td>
+      <td>${esc(event.reason || "-")}</td>
+    </tr>`).join("") : `<tr><td colspan="6" class="muted">暂无修复事件</td></tr>`;
+  $("repairCounts").textContent =
+    `pending=${pending.length} · history total=${(data.repair_history && data.repair_history.total) || 0} · replicas=${(data.replica_table && data.replica_table.count) || "-"}`;
+}
+
+function renderSummary(data) {
+  const pending = (data.pending_repairs && data.pending_repairs.count) || 0;
+  const leases = (data.leases && data.leases.count) || 0;
+  const replicas = (data.replica_table && data.replica_table.count) || 0;
+  const alive = data.dn_monitor && data.dn_monitor.alive ? data.dn_monitor.alive.length : 0;
+  const totalDns = Object.keys(data.dn_ports || {}).length;
+  $("summaryBadges").innerHTML = `
+    <span class="badge ${data.mds ? "ok" : "bad"}">MDS ${data.mds ? "在线" : "离线"}</span>
+    <span class="badge ${alive === totalDns ? "ok" : "warn"}">DN alive ${alive}/${totalDns}</span>
+    <span class="badge ${pending ? "warn" : "ok"}">待修复 ${pending}</span>
+    <span class="badge info">租约 ${leases}</span>
+    <span class="badge info">chunk 副本条目 ${replicas}</span>`;
+  const errors = data.errors || {};
+  const errorKeys = Object.keys(errors);
+  $("statusErrors").textContent = errorKeys.length ? ("MDS 部分接口失败: " + errorKeys.map(k => `${k}=${errors[k]}`).join("; ")) : "";
+  const datalist = $("clientList");
+  const names = Object.keys(data.web_clients || {});
+  if ($("clientName").value && !names.includes($("clientName").value)) names.push($("clientName").value);
+  datalist.innerHTML = names.map(n => `<option value="${esc(n)}"></option>`).join("");
+}
+
+async function refreshStatus() {
+  try {
+    const data = await apiGet("/api/status");
+    renderMds(data);
+    renderDns(data);
+    renderSummary(data);
+    renderCache(data);
+    renderRepairs(data);
+  } catch (err) {
+    setMessage("刷新状态失败: " + errorText(err), true);
+  }
+}
+
+// ------------------------------------------------------------ file ops
+function setPath(path) {
+  $("pathInput").value = path;
+}
+
+function renderLs(result) {
+  const entries = result.entries || [];
+  const wrap = $("lsTableWrap");
+  wrap.style.display = "block";
+  $("statOutput").style.display = "none";
+  $("lsMeta").textContent = `${result.path} · ${entries.length} 项`;
+  const body = $("lsBody");
+  body.innerHTML = entries.length ? entries.map((entry) => `
+    <tr>
+      <td>${entry.kind === "dir" ? "目录" : "文件"}</td>
+      <td><span class="clickable" data-path="${esc(entry.path)}" onclick="pickEntry(this)">${esc(entry.name)}</span></td>
+      <td>${esc(entry.size)}</td>
+      <td>v${esc(entry.version)}</td>
+      <td>${esc(entry.id)}</td>
+      <td><code>${esc(entry.path)}</code></td>
+    </tr>`).join("") : `<tr><td colspan="6" class="muted">(空目录)</td></tr>`;
+}
+
+function pickEntry(el) {
+  setPath(el.getAttribute("data-path"));
+}
+
+async function fileOp(action) {
+  setLine("fileResultLine", "", false);
+  const path = ($("pathInput").value || "").trim();
+  const client = clientName();
+  try {
+    let result;
+    if (action === "mkdir") result = await apiPost("/api/mkdir", { path, client });
+    else if (action === "touch") result = await apiPost("/api/touch", { path, client });
+    else if (action === "rm") result = await apiPost("/api/rm", { path, client });
+    else if (action === "write") result = await apiPost("/api/write", { path, content: $("writeContent").value, client });
+    else if (action === "stat") result = await apiGet("/api/stat", { path, client });
+    else if (action === "ls") result = await apiGet("/api/ls", { path: path || "/", client });
+    else if (action === "read") result = await apiGet("/api/read", { path, client });
+
+    if (action === "ls") {
+      renderLs(result);
+      setLine("fileResultLine", `OK ls ${result.path} (${(result.entries || []).length} entries)`, false);
+    } else if (action === "stat") {
+      $("lsTableWrap").style.display = "none";
+      $("lsMeta").textContent = "";
+      $("statOutput").style.display = "block";
+      $("statOutput").textContent = JSON.stringify(result, null, 2);
+      setLine("fileResultLine", `OK stat ${path} (inode=${result.id}, version=${result.version}, kind=${result.kind})`, false);
+    } else if (action === "read") {
+      $("readOutput").value = result.content;
+      $("readMeta").textContent = `${result.path} · ${result.size} bytes · ${result.is_binary ? "binary (展示可能有乱码)" : "utf-8"} · client=${client}`;
+      setLine("fileResultLine", `OK read ${path} (${result.size} bytes) — 查看下方操作日志的 detail.cache 判断命中/回源`, false);
+    } else if (action === "write") {
+      const detail = `version=${result.version}, size=${result.size}, chunks=${(result.chunks || []).length}, degraded=${!!result.degraded}, notified=${(result.invalidations && result.invalidations.notified || []).length}`;
+      setLine("fileResultLine", `OK write ${path} (${detail})`, false);
+    } else if (action === "touch") {
+      setLine("fileResultLine", `OK touch ${path} (inode=${result.id}, version=${result.version})`, false);
+    } else if (action === "mkdir") {
+      setLine("fileResultLine", `OK mkdir ${path} (inode=${result.id})`, false);
+    } else if (action === "rm") {
+      setLine("fileResultLine", `OK rm ${path} (kind=${result.kind})`, false);
+    }
+    await refreshStatus();
+    await refreshOps();
+  } catch (err) {
+    setLine("fileResultLine", errorText(err), true);
+    await refreshOps();
+  }
+}
+
+// ------------------------------------------------------------- cache/logs
+async function refreshOps() {
+  const client = clientName();
+  try {
+    const data = await apiGet("/api/ops", { client, limit: 80 });
+    const entries = data.entries || [];
+    $("opsBody").innerHTML = entries.length ? entries.slice().reverse().map((entry) => {
+      const detail = entry.detail ? JSON.stringify(entry.detail) : "";
+      const ok = String(entry.result || "").startsWith("OK");
+      return `<tr>
+        <td>${esc(entry.ts || "")}</td>
+        <td>${esc(entry.op || "")}</td>
+        <td><code>${esc(entry.file || "")}</code></td>
+        <td>${entry.ver === null || entry.ver === undefined ? "-" : esc(entry.ver)}</td>
+        <td><span class="badge ${ok ? "ok" : "bad"}">${esc(entry.result || "")}</span></td>
+        <td><code>${esc(detail)}</code></td>
+      </tr>`;
+    }).join("") : `<tr><td colspan="6" class="muted">暂无操作日志（logs/ops-${esc(client)}.log）</td></tr>`;
+    $("opsMeta").textContent = `ops-${client}.log 最近 ${entries.length} 条（最新在上）`;
+  } catch (err) {
+    $("opsMeta").textContent = "读取操作日志失败: " + errorText(err);
+  }
+}
+
+async function refreshLogs() {
+  const component = $("logComponent").value;
+  try {
+    const data = await apiGet("/api/logs", { component, limit: 160 });
+    if (!data.lines || !data.lines.length) {
+      $("componentLog").textContent = data.missing
+        ? `未找到 logs/${component}.log（可能该进程未启动或尚未写入日志）`
+        : `logs/${component}.log 暂无日志行`;
+      return;
+    }
+    $("componentLog").textContent = data.lines.join("\n");
+  } catch (err) {
+    $("componentLog").textContent = "读取日志失败: " + errorText(err);
+  }
+}
+
+async function refreshAll() {
+  await refreshStatus();
+  await refreshOps();
+  await refreshLogs();
+}
+
+// ------------------------------------------------------------- faults/repair
+async function killDn(name) {
+  if (!confirm(`确认 kill ${name}？这将模拟数据节点进程宕机。`)) return;
+  setLine("repairActionLine", `正在 kill ${name}...`, false);
+  try {
+    const result = await apiPost("/api/kill_dn", { name });
+    setLine("repairActionLine",
+      `kill ${result.name}: pid=${result.pid}, killed=${result.killed} ${result.message || ""}`, !result.killed);
+    setTimeout(refreshStatus, 600);
+    setTimeout(refreshStatus, 1800);
+    setTimeout(refreshStatus, 3600);
+  } catch (err) {
+    setLine("repairActionLine", "kill 失败: " + errorText(err), true);
+  }
+}
+
+async function startDn(name) {
+  setLine("repairActionLine", `正在重启 ${name}...`, false);
+  try {
+    const result = await apiPost("/api/start_dn", { name });
+    setLine("repairActionLine", result.message || `start ${name} pid=${result.pid}`, false);
+    setTimeout(refreshStatus, 900);
+    setTimeout(refreshStatus, 2000);
+    setTimeout(refreshStatus, 3500);
+  } catch (err) {
+    setLine("repairActionLine", "重启失败: " + errorText(err), true);
+  }
+}
+
+async function repairNow() {
+  const btn = $("repairNowBtn");
+  btn.disabled = true;
+  setLine("repairResult", "正在对所有存活副本执行 verify_chunk + 修复...", false);
+  setLine("repairActionLine", "", false);
+  try {
+    const result = await apiPost("/api/repair_now", {});
+    const verified = result.verified;
+    const detected = (result.detected || []).length;
+    const repaired = (result.repaired || []).length;
+    const pending = result.pending_count;
+    setLine("repairResult",
+      `OK scrub: verified=${verified}, detected=${detected}, repaired=${repaired}, pending=${pending}`, false);
+    $("repairResult").textContent += "\n" + JSON.stringify(result, null, 2);
+    await refreshStatus();
+    await refreshLogs();
+    await refreshOps();
+  } catch (err) {
+    setLine("repairResult", "修复失败: " + errorText(err), true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// ---------------------------------------------------------------- init
+$("clientName").addEventListener("change", async () => {
+  await refreshStatus();
+  await refreshOps();
+});
+$("pathInput").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") fileOp("ls");
+});
+setInterval(() => { if (!document.hidden) refreshStatus(); }, 5000);
+refreshAll();
+</script>
+</body>
+</html>

@@ -1,9 +1,10 @@
 # 设计文档
 
-> 状态：三周计划 D1–D16 全部完成（第一周骨架/持久化/基本操作；第二周双副本管道、
+> 状态：D1–D20 全部完成并收尾（第一周骨架/持久化/基本操作；第二周双副本管道、
 > 副本表、租约、缓存、心跳/降级写/修复、T1–T5、D14 收尾；第三周 D15 恢复闭环与
-> MDS 重启租约恢复、D16 T1–T9 矩阵测试报告）。D17–D18 可在此基础上补充关键
-> 机制的代码级说明。
+> MDS 重启租约恢复、D16 T1–T9 矩阵测试报告、D17–D18 实验报告核心章节、D19 加分项
+> LRU/并行读写/权限/校验和修复、D20 打包与演示/AI 说明），另提供可选本地 Web
+> 操作控制台（`src/web/`）。
 
 ## 1. 系统架构
 
@@ -30,6 +31,7 @@
 | MDS | `src/mds/` | 命名空间与元数据、副本表、租约、客户端失效注册表、DN 心跳成员表与修复编排，WAL + 快照持久化 |
 | DN | `src/dn/` | chunk 落盘、SHA-256 校验、重启恢复、主从复制管道、心跳上报、repair 复制源 |
 | Client | `src/client/` | 文件操作编排、chunk 切分/管道上传/降级写/校验、缓存与失效监听、操作日志 |
+| Web 控制台（可选） | `src/web/` | 标准库 HTTP 服务 + 单页 HTML：集群状态、文件操作、缓存/日志展示、DN 故障注入与修复巡检 |
 
 ## 2. 进程与端口
 
@@ -120,6 +122,29 @@ chunk 正文以 base64 字符串经 JSON 传输。
 CLI 子命令同上，另有 `serve`、`ping`。全局参数：`--host`、`--mds-port`、
 `--dn1-port`、`--dn2-port`、`--name`、`--log-dir`、`--cache-dir`、`--cache-ttl`；
 `serve` 额外支持 `--cache-dir`、`--mds-host`、`--mds-port` 并向 MDS 注册失效端点。
+
+### 3.5 本地 Web 控制台（可选，`src/web/`）
+
+启动：`python -m src.web.server [--port 8080] [--bind-host 127.0.0.1] [--host 127.0.0.1 --mds-port 8000 --dn1-port 8001 --dn2-port 8002] [--cache-dir CACHE_DIR] [--log-dir LOG_DIR] [--pids-file ...]`；
+默认仅本机访问，标准库 `ThreadingHTTPServer` + 单页 `index.html`，无外部依赖。
+后端 `ConsoleBackend` 维护按客户端名池化的长连接 `DFSClient`（每个名字独立
+`cache/<name>` 与失效监听，可用于同页演示 web1/web2 写后失效推送）。
+
+| 方法/路径 | 参数 | 说明 |
+|---|---|---|
+| `GET /` | - | 单页控制台 HTML |
+| `GET /api/status` | - | MDS ping、DN 心跳监控、DN/TCP ping、租约、pending_repairs、repair_history、replica_table、web 客户端缓存统计；MDS 不可达时返回 errors 与空值 |
+| `GET /api/replicas` / `/api/repairs` | - | 副本表 / 待修复+修复历史 |
+| `GET /api/ls` / `/api/stat` / `/api/read` | `path, client` | 文件操作（read 返回 UTF-8 内容/大小/是否二进制） |
+| `GET /api/ops` | `client, limit` | 读取 `logs/ops-<client>.log` 尾部 JSON 条目 |
+| `GET /api/logs` | `component, limit` | 读取 `logs/<component>.log` 尾部（白名单正则、拒绝 `..`） |
+| `POST /api/mkdir` / `/api/touch` / `/api/write` / `/api/rm` | `{path, content, client}` | 文件操作，全部经 `DFSClient`（租约/副本/缓存/操作日志） |
+| `POST /api/repair_now` | `{}` | 调 MDS `repair_now(scrub=True)` 巡检修复 |
+| `POST /api/kill_dn` / `/api/start_dn` | `{name}` | 基于 `run/pids.json` / `taskkill` / `subprocess.Popen` 杀或重启本机 DN |
+
+错误响应统一 `{ok:false,error:{code,message,details?}}`（RemoteError/ClientError→400，
+RPC 连接错误→502，未知→500）；前端展示 DN 心跳状态、修复事件、缓存命中率、
+操作日志与服务日志，并提供“杀 DN / 重启 DN / 触发巡检修复”按钮。
 
 ## 4. 元数据模型（D2–D3）
 
@@ -431,16 +456,41 @@ DN1 restart:
   测试/重启场景旧连接幽灵服务；`serve_forever` 维持监听关闭与钩子执行；
 - D16：`scripts/run_matrix_t1_t9.ps1` 固定 `RPC_FAULT_SEED=42`、
   `PYTHONHASHSEED=42` 依次运行 T1–T9 目标；`docs/test_report.md` 记录矩阵、
-  105 项分类统计、复现命令、日志摘录与截图清单。
+  分类统计、复现命令、日志摘录与截图清单。
+
+### 6.11 D19 加分项扩展与 D20 收尾
+
+- **LRU 缓存替换**：`ClientCache` 内存由 `OrderedDict` 维护 LRU 顺序，容量
+  `cache_capacity` / `DFS_CACHE_CAPACITY`（默认 8，最小 1）；命中/写入/磁盘回填
+  `move_to_end`，超过容量 `popitem(last=False)` 淘汰最久未用条目并调用
+  `_delete_disk_all_versions` 删除其磁盘版本，累计 `lru_evictions` 并写入读日志
+  `cache_lru_evictions`；详见 `docs/bonus.md`。
+- **分块并行读写**：`DFSClient` 持有惰性 `ThreadPoolExecutor(max_workers=
+  parallel_workers)`（默认 `PARALLEL_WORKERS=4`）；`_dn()` 用 `threading.local()`
+  为每个 I/O 线程建立独立 `RPCClient`（统一登记、`close()` 时先 shutdown executor
+  再关闭连接）；读通过 `_run_parallel(self._fetch_chunk, chunks)` 并行取块并按索引
+  拼接（失败取消/等待后抛出）；写先生成全量 chunk 规格并登记清理集合，`upload_one`
+  并行上传/降级重试/校验 ack，等待 future 期间按 `lease_ttl/2` 续约，结果按索引
+  组装后 `commit_write`。
+- **权限位（owner/group/other）**：`Inode` 新增 `owner/group`（默认 root，兼容
+  旧快照/WAL），`mode` 9 位 POSIX 权限；`MetadataStore._normalize_identity/_allows/
+  _require_ancestors_execute/_require_access/_require_dir_mutation` 统一判定，
+  `user=="root"` 绕过；MDS `stat/list/mkdir/create/delete/open/commit_write/chmod`
+  接收 `user/groups`，新增 `PermissionDeniedError` 与 `chmod`；`DFSClient` 构造参数
+  `user/groups/group` 与 `chmod(path,mode)`；CLI `--user/--groups/--mode` 与
+  `chmod` 子命令；`open(r/w)` 检查目标 read/write+祖先 execute，目录创建/删除检查
+  父目录 write+execute，`list` 需 read+execute，`commit_write` 复核写权限。
+- D20：`docs/ai_usage.md`、`docs/demo_rehearsal.md`、`scripts/package.ps1`（生成
+  `学号_姓名.zip`，排除运行期目录与缓存），README 汇总端口/角色/启动/测试/打包；
+  加分项专项测试位于 `tests/test_bonus_*.py`。
 
 ## 7. 故障注入与测试现状
 
-`FaultConfig` 已就绪（D13 的 T1–T9 将复用）。当前 **105 项测试**全部通过：
+`FaultConfig` 已就绪（D13 的 T1–T9 将复用）。当前 **116 项测试**全部通过：
 RPC 17、元数据 23、MDS 端到端 5、chunk 存储 15、DN 端到端 3、客户端端到端 9、
 复制管道与副本表 9、租约 6、客户端缓存 8、故障容错 T1–T5 5、D14 日志字段 1、
-D15 恢复闭环 4（读路径坏副本自愈、scrub 修复 missing/checksum_mismatch、DN 重启
-上报校验和修复、MDS 崩溃重启租约与待修复副本表恢复）；全量矩阵 T1–T9 可用
-`scripts/run_matrix_t1_t9.ps1` 一键运行，详见 `docs/test_report.md`。
+D15 恢复闭环 4、Web 控制台 4、D19 加分项 7（LRU 2、并行 2、权限 2、校验和修复 1）；
+全量矩阵 T1–T9 可用 `scripts/run_matrix_t1_t9.ps1` 一键运行，详见 `docs/test_report.md`。
 
 ## 8. 权衡与局限性
 
@@ -461,10 +511,17 @@ D15 恢复闭环 4（读路径坏副本自愈、scrub 修复 missing/checksum_mi
 - 删除路径 `rm/delete` 暂不参与租约冲突（并发写+删除的竞争留待后续完善）；
 - 转发失败时主副本回滚本地副本；若下游已写入但 ack 丢失，依赖客户端清理
   尽力删除，客户端也失败时可能残留未被元数据引用的孤儿 chunk；
-- 缓存失效推送尽力而为，依赖打开时版本校验与 TTL 兜底；缓存未实现 LRU/LFU，
+- 缓存失效推送尽力而为，依赖打开时版本校验与 TTL 兜底；D19 已加容量受控 LRU
+  （默认 8 条目，内存超限清磁盘，磁盘旧条按需清理），但未实现 LFU/字节上限，
   TTL 自写入起算不滑动续期；同一 client cache 目录跨集群复用前需清理；
 - 整文件覆盖写，非追加写；不支持随机区间写；
 - 元数据每次变更 fsync、快照全量写入，命名空间大时 checkpoint 开销线性增长；
-- 读整块进内存，chunk 上限 8MB；
-- 未实现 `rename`、递归删除、权限语义；
-- 单机多进程模拟，网络分区以进程级故障 + RPC 丢包模拟。
+- 读整块进内存，chunk 上限 8MB；并行 I/O 默认 4 线程、每线程独立 RPC 连接，
+  chunk 少时自动顺序；
+- D19 权限为课程级 POSIX 9 位模型（owner/group/other + root 绕过，组名为字符串，
+  无真实鉴权/ACL/SUID/sticky，`update` 管理接口不受权限约束）；未实现 `rename`、
+  递归删除；
+- 单机多进程模拟，网络分区以进程级故障 + RPC 丢包模拟；
+- Web 控制台为本地演示工具：默认只绑定 127.0.0.1，无鉴权/HTTPS，不应暴露公网；
+  读接口按 UTF-8（errors=replace）展示内容，二进制文件仅提示 `is_binary`；kill/start DN
+  依赖本机进程与 `run/pids.json`，跨机部署需改用远程进程管理。

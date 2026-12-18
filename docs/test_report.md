@@ -13,10 +13,11 @@
 
 | 项目 | 命令 | 结果 |
 |---|---|---|
-| 全量自动化测试 | `powershell -ExecutionPolicy Bypass -File scripts\run_tests.ps1` | **105 项全部通过（OK）** |
+| 全量自动化测试 | `powershell -ExecutionPolicy Bypass -File scripts\run_tests.ps1` | **116 项全部通过（OK）** |
 | 故障测试 T1–T5 | `powershell -ExecutionPolicy Bypass -File scripts\run_t1_t5.ps1` | **5 项全部通过** |
 | 全量矩阵 T1–T9 | `powershell -ExecutionPolicy Bypass -File scripts\run_matrix_t1_t9.ps1` | **13 个目标全部通过，seed=42** |
-| 等价 unittest 命令 | `python -m unittest discover -s tests -t . -v` | **Ran 105 tests ... OK** |
+| D19 加分项独立测试 | `python -m unittest -v tests.test_bonus_lru tests.test_bonus_parallel_io tests.test_bonus_permissions tests.test_bonus_checksum_repair` | **7 项全部通过** |
+| 等价 unittest 命令 | `python -m unittest discover -s tests -t . -v` | **Ran 116 tests ... OK** |
 
 ## 3. 测试矩阵 T1–T9
 
@@ -32,7 +33,7 @@
 | T8 | MDS 重启元数据/状态恢复 | 停止 MDS（WAL-only 崩溃/正常重启） | WAL 回放后元数据完整；`leases.json` 恢复未过期租约；待修复副本表条目恢复并可继续修复 | `tests/test_mds_rpc.py` 崩溃恢复 + `tests/test_d15_recovery.py` MDS 重启测试 | PASS |
 | T9 | 坏副本检测与修复 | 手工篡改 DN chunk 文件 / 删除副本文件 / 重启前篡改 | 读路径或 `scrub`/重启上报发现 `checksum_mismatch`/`missing`，从健康副本重建，日志与 `repair_history` 记录证据 | `tests/test_d15_recovery.py` 三个恢复用例 | PASS |
 
-### 3.1 全量测试分类统计（105 项）
+### 3.1 全量测试分类统计（116 项）
 
 | 模块 | 数量 | 说明 |
 |---|---:|---|
@@ -48,11 +49,13 @@
 | 故障容错 T1–T5 | 5 | 显式矩阵脚本 |
 | D14 日志字段 | 1 | 全操作 detail 字段与取值 |
 | D15 恢复闭环 | 4 | 坏副本/缺失副本修复、DN 重启上报、MDS 重启租约与待修复表恢复 |
+| Web 控制台（可选） | 4 | 页面/状态/日志校验、文件操作与缓存命中日志、浏览器双客户端失效推送、repair_now 与故障 API 校验 |
+| D19 加分项 | 7 | LRU 2、分块并行读写 2、owner/group/other 权限+chmod 2、校验和坏副本独立重建 1 |
 
 ## 4. 运行命令与复现方式
 
 ```powershell
-# 全量测试（可截图末尾 Ran 105 tests ... OK）
+# 全量测试（可截图末尾 Ran 116 tests ... OK）
 powershell -ExecutionPolicy Bypass -File scripts\run_tests.ps1
 
 # T1-T5 一键脚本
@@ -112,7 +115,7 @@ powershell -ExecutionPolicy Bypass -File scripts\kill_dn.ps1 -Name dn1
 
 ## 6. 报告截图清单（建议）
 
-1. `scripts\run_tests.ps1` 末尾：`Ran 105 tests ... OK`；
+1. `scripts\run_tests.ps1` 末尾：`Ran 116 tests ... OK`；
 2. `scripts\run_matrix_t1_t9.ps1` 末尾：`T1-T9 MATRIX: ALL PASSED (seed=42)`；
 3. `kill_dn.ps1` 输出 + `dn_status` 中 DN1 由 `alive` 变为 `dead`（`misses=3`）；
 4. 重启 DN1 后 `pending_repairs` 归零、`repair_history` 中 `detected_bad_replica`
