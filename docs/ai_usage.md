@@ -1,13 +1,15 @@
-# AI 使用说明与反思（D20 提交版草稿）
+# AI 使用说明与反思（D20 提交版）
 
-> 说明：本文件是可直接提交的 AI 使用披露模板；请按本人实际使用工具、对话与代码修改
-> 过程核对/删改，确保真实。详细代码上下文见 `docs/report.md` 第 5、6 章。
+> 说明：本文件按课程 PDF 要求披露 AI 使用情况；请按本人实际使用过程核对/补充其他工具
+> 与自行编写部分，确保真实。详细代码上下文见 `docs/report.md` 第 5、6 章。
 
 ## 1. AI 工具与使用范围
 
+- 使用工具：**opencode**（命令行 AI 编程助手，当前会话模型 `deepseek-v4.1-flash`）；
+  未使用第三方完整分布式协议库（raft/pbft/yjs 等），核心实现仅依赖 Python 标准库；
 - 使用方式：AI 辅助设计讨论、代码骨架/样板生成、测试用例与文档草稿整理；
-- 核心不变量与机制决策由本人负责并通过自动化测试/日志验证；
-- 未让 AI 直接生成最终提交结论或替代运行验证。
+- 核心不变量与机制决策由本人确定并通过自动化测试/日志验证；
+- 未让 AI 直接生成最终提交结论或替代运行验证（报告中数据/日志摘录均来自实际运行）。
 
 | 模块 | AI 辅助内容 | 人工决策与验证 |
 |---|---|---|
@@ -47,8 +49,10 @@
   `OK`）；
 - 固定种子故障矩阵：`scripts/run_matrix_t1_t9.ps1`（`RPC_FAULT_SEED=42`、
   `PYTHONHASHSEED=42`）全部 PASS；
+- 真实多进程测试：`python scripts/multiprocess_test.py` 启动 MDS/DN1/DN2 与多个独立
+  CLI 子进程，T1–T4 全部 PASS；
 - 每项加分项独立测试：`tests/test_bonus_lru.py`、`test_bonus_parallel_io.py`、
-  `test_bonus_permissions.py`、`test_bonus_checksum_repair.py`；
+  `test_bonus_permissions.py`、`test_bonus_checksum_repair.py`（共 7 项）；
 - 手工/半自动演示：`scripts/kill_dn.ps1`、`docs/test_report.md` 第 6 节截图清单、
   `docs/demo_rehearsal.md` 彩排流程、Web 控制台操作。
 

@@ -16,6 +16,7 @@
 | 全量自动化测试 | `powershell -ExecutionPolicy Bypass -File scripts\run_tests.ps1` | **116 项全部通过（OK）** |
 | 故障测试 T1–T5 | `powershell -ExecutionPolicy Bypass -File scripts\run_t1_t5.ps1` | **5 项全部通过** |
 | 全量矩阵 T1–T9 | `powershell -ExecutionPolicy Bypass -File scripts\run_matrix_t1_t9.ps1` | **13 个目标全部通过，seed=42** |
+| 真实多进程测试 T1–T4 | `python scripts\multiprocess_test.py` | **独立 MDS+2DN+CLI 子进程 T1–T4 全部 PASS** |
 | D19 加分项独立测试 | `python -m unittest -v tests.test_bonus_lru tests.test_bonus_parallel_io tests.test_bonus_permissions tests.test_bonus_checksum_repair` | **7 项全部通过** |
 | 等价 unittest 命令 | `python -m unittest discover -s tests -t . -v` | **Ran 116 tests ... OK** |
 
@@ -63,6 +64,12 @@ powershell -ExecutionPolicy Bypass -File scripts\run_t1_t5.ps1
 
 # T1-T9 全矩阵（固定 RPC_FAULT_SEED=42 / PYTHONHASHSEED=42）
 powershell -ExecutionPolicy Bypass -File scripts\run_matrix_t1_t9.ps1
+
+# 真实多进程测试（独立 MDS/DN1/DN2 与 CLI 子进程）
+python scripts\multiprocess_test.py
+
+# D19 加分项专项测试（7 项）
+python -m unittest -v tests.test_bonus_lru tests.test_bonus_parallel_io tests.test_bonus_permissions tests.test_bonus_checksum_repair
 ```
 
 对单个脚本可直接运行，例如：

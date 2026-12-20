@@ -347,14 +347,17 @@ Distributed-file-system/
 │   ├── test_bonus_parallel_io.py        (2)
 │   ├── test_bonus_permissions.py        (2)
 │   └── test_bonus_checksum_repair.py    (1)
-├── scripts/             # start_all / stop_all / run_tests / demo_d5_d6 / kill_dn / run_t1_t5 / run_matrix_t1_t9 / package
+├── scripts/             # start_all / stop_all / run_tests / demo_d5_d6 / kill_dn / run_t1_t5 / run_matrix_t1_t9 / multiprocess_test.py / package
 ├── docs/design.md       # 设计文档（D1-D16 定稿）
 ├── docs/test_report.md  # D16 测试矩阵报告与日志摘录
-├── docs/report.md       # D17-D18 实验报告核心章节（代码逐段解释/分析/体会）
+├── docs/report.md       # 实验报告 Markdown（按 PDF 8 章要求完善，含代码逐段解释/分析/体会）
+├── docs/分布式文件系统课程设计实验报告.docx  # Word 版报告（已插入 §4 截图，可用 build_report_docx.py 重建）
+├── docs/screenshots/    # 实验报告插图（9 张测试/修复/加分项截图）
 ├── docs/bonus.md        # D19 加分项实现与独立验证
-├── docs/ai_usage.md     # D20 AI 使用说明与反思（提交版草稿）
+├── docs/ai_usage.md     # D20 AI 使用说明与反思（提交版）
 ├── docs/demo_rehearsal.md  # D20 演示彩排清单
 ├── docs/final_summary.md   # D1-D20 最终收尾总结与提交检查清单
+├── docs/compliance_checklist.md  # 对照课程 PDF 的逐项要求检查表
 └── README.md
 ```
 
@@ -569,6 +572,9 @@ powershell -ExecutionPolicy Bypass -File scripts\run_tests.ps1
 # T1-T9 全量故障/恢复矩阵（固定随机种子 42）
 powershell -ExecutionPolicy Bypass -File scripts\run_matrix_t1_t9.ps1
 
+# 真实多进程测试（独立 MDS/DN/CLI 子进程，覆盖 T1-T4）
+python scripts\multiprocess_test.py
+
 # D19 加分项独立测试
 python -m unittest -v tests.test_bonus_lru tests.test_bonus_parallel_io tests.test_bonus_permissions tests.test_bonus_checksum_repair
 
@@ -585,4 +591,6 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1 -StudentId "你的�
 - 加分项细节：`docs/bonus.md`；
 - AI 使用说明与反思：`docs/ai_usage.md`；
 - 演示彩排：`docs/demo_rehearsal.md`；
+- PDF 要求逐项检查：`docs/compliance_checklist.md`；
+- 真实多进程测试脚本（PDF 要求的本地多进程脚本）：`python scripts\multiprocess_test.py`；
 - D1–D20 全部完成，可按学校模板排版报告并打包提交。

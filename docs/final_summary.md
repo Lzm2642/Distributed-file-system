@@ -19,6 +19,8 @@
 ## 2. 最终验证结果
 
 - 全量自动化：**116 项测试全部通过**（`scripts/run_tests.ps1`）；
+- 真实多进程测试：`python scripts/multiprocess_test.py` 独立 MDS/DN1/DN2/CLI 子进程 T1–T4 通过；
+- 对照课程 PDF 要求检查表：`docs/compliance_checklist.md`（必做项全部满足，加分项 4/7 实现）；
 - T1–T5 一键脚本：5 项通过；
 - T1–T9 固定种子（`RPC_FAULT_SEED=42`/`PYTHONHASHSEED=42`）矩阵：13 个目标全部通过；
 - D19 加分项独立测试：7 项通过（LRU 2、并行 I/O 2、权限 2、校验和修复 1）；
@@ -31,15 +33,18 @@
 |---|---|
 | 源码 | `src/{common,rpc,mds,dn,client,web}/` |
 | 自动化测试 | `tests/`（116 项，含 T1–T9、D14/D15、Web、D19 加分项） |
-| 脚本 | `scripts/{start_all,stop_all,run_tests,demo_d5_d6,kill_dn,run_t1_t5,run_matrix_t1_t9,package}.ps1` |
-| 说明文档 | `README.md`、`docs/design.md`、`docs/test_report.md`、`docs/report.md`、`docs/bonus.md`、`docs/ai_usage.md`、`docs/demo_rehearsal.md`、本文件 |
+| 脚本 | `scripts/{start_all,stop_all,run_tests,demo_d5_d6,kill_dn,run_t1_t5,run_matrix_t1_t9,package}.ps1` + `scripts/multiprocess_test.py` |
+| 说明文档 | `README.md`、`docs/design.md`、`docs/test_report.md`、`docs/report.md`、`docs/分布式文件系统课程设计实验报告.docx`、`docs/bonus.md`、`docs/ai_usage.md`、`docs/demo_rehearsal.md`、`docs/compliance_checklist.md`、本文件 |
+| 报告插图 | `docs/screenshots/`（图4-1～图4-15，已插入 Word 报告对应章节） |
 | 演示 | `scripts/start_all.ps1` + CLI / `demo_d5_d6.ps1` / `python -m src.web.server` + `docs/demo_rehearsal.md` |
 | 提交压缩包 | 运行 `scripts/package.ps1 -StudentId 学号 -Name 姓名` 生成 `学号_姓名.zip` |
 
 ## 4. 提交前最后检查清单
 
-1. 按学校模板排版 `docs/report.md`，把实际截图插入测试/运行章节；`docs/ai_usage.md` 与报告
-   第 5、6 章请按个人真实 AI 使用过程核对/删改，勿原样照搬草稿；
+1. Word 报告已生成：`docs/分布式文件系统课程设计实验报告.docx`（由 `scripts/build_report_docx.py`
+   从 `docs/report.md` + `docs/screenshots/` 生成，图4-1～图4-9 已插入 §4.1/§4.2）；
+   请按学校模板调整封面/页数（目标 12–16 页、不超过 20 页），并核对 `docs/ai_usage.md`
+   与报告第 5、6 章的真实 AI 使用情况；
 2. 运行一次 `scripts/run_tests.ps1` 截图 `Ran 116 tests ... OK`，必要时再截
    `scripts/run_matrix_t1_t9.ps1` 的 `T1-T9 MATRIX: ALL PASSED (seed=42)`；
 3. 按 `docs/demo_rehearsal.md` 走一遍 5–8 分钟演示，确认 `kill_dn`/重启 DN/修复日志、

@@ -17,6 +17,9 @@ powershell -ExecutionPolicy Bypass -File scripts\run_tests.ps1
 powershell -ExecutionPolicy Bypass -File scripts\run_matrix_t1_t9.ps1
 # 记录末行：T1-T9 MATRIX: ALL PASSED (seed=42)
 
+# 真实多进程测试（独立 MDS + 2 DN + 多个 CLI 子进程；约 15 秒，可提前截图）
+python scripts\multiprocess_test.py
+
 # 如要现场展示加分项建议直接跑专项测试：
 python -m unittest -v tests.test_bonus_lru tests.test_bonus_parallel_io tests.test_bonus_permissions tests.test_bonus_checksum_repair
 
